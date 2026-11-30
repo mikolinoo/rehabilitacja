@@ -94,7 +94,7 @@ Program może wczytać CSV z punktami zamiast liczyć je z obrazu. Plik musi mie
 - `time_s`: czas w sekundach (z zegara nagrania, nie `numer / fps`, bo odstępy mogą być nierówne),
 - `{nazwa}_x` i `{nazwa}_y` dla każdego z 12 punktów, np. `left_shoulder_x`, `left_shoulder_y`.
 
-Pusta para `x`/`y` oznacza brak punktu w tej klatce. Program nie zna kątów ani SI w CSV, więc są puste (`None`) i nie ma zdarzeń.
+Pusta para `x`/`y` oznacza brak punktu w tej klatce, a para `0`/`0` też (odrzucony punkt). Wersja v2 ma dodatkowo kolumny `{strona}_{staw}_kat_smooth` (kąty, `0` = brak). Bez nich (v1) kąty i SI są puste (`None`) i nie ma zdarzeń. Z kątami SI liczy potok tymczasowym wzorem (patrz `docs/integracja.md`).
 
 CSV o tej samej nazwie co film (np. `film.csv` obok `film.MP4`) wczytuje się automatycznie. Inny plik można wybrać przyciskiem „Wczytaj CSV…”.
 

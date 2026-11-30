@@ -39,23 +39,29 @@ class PotokBazowy(ABC):
 
 
 class PotokCsv(PotokBazowy):
-    """Punkty z CSV. Kątów i SI nie ma."""
+    """Punkty z CSV. Kąty są tylko w CSV v2; wtedy SI liczy si_tymczasowe."""
 
     def __init__(self, dane, nazwa):
         self._dane = dane  # {numer klatki: wynik}
         self._nazwa = nazwa
+        self._ma_katy = any(wynik["angles"] is not None for wynik in dane.values())
 
     def opis_zrodla(self):
-        return {"typ": "csv", "nazwa": self._nazwa, "klatek": len(self._dane), "ma_katy_i_si": False}
+        return {"typ": "csv", "nazwa": self._nazwa, "klatek": len(self._dane), "ma_katy_i_si": self._ma_katy}
 
     def analizuj_klatke(self, klatka, frame_idx, czas_s):
         wiersz = self._dane.get(frame_idx)
         if wiersz is None:
             return {"frame_idx": frame_idx, "timestamp": round(czas_s, 3), "angles": None, "si": None, "landmarks": None}
-        return dict(wiersz)
+        wynik = dict(wiersz)
+        if self._ma_katy and wynik["angles"] is not None:
+            wynik["si"] = si_tymczasowe(wynik["angles"])
+        return wynik
 
     def przelicz_lekkie(self, wyniki, ustawienia):
-        return list(wyniki), []
+        if not self._ma_katy:
+            return list(wyniki), []
+        return przelicz_si_i_zdarzenia(wyniki, ustawienia)
 
 
 class PotokAtrapa(PotokBazowy):
@@ -66,7 +72,7 @@ class PotokAtrapa(PotokBazowy):
 
     def analizuj_klatke(self, klatka, frame_idx, czas_s):
         katy = self._katy(czas_s, frame_idx)
-        si = self._si(katy)
+        si = si_tymczasowe(katy)
         return {
             "frame_idx": frame_idx,
             "timestamp": round(czas_s, 3),
@@ -76,15 +82,7 @@ class PotokAtrapa(PotokBazowy):
         }
 
     def przelicz_lekkie(self, wyniki, ustawienia):
-        stawy = analizowane_stawy(ustawienia)
-        warning, alarm = progi(ustawienia)
-        przeliczone = []
-        for wynik in wyniki:
-            si = dict(wynik["si"])
-            si["total"] = srednia_si(wynik["si"], stawy)
-            przeliczone.append({"frame_idx": wynik["frame_idx"], "timestamp": wynik["timestamp"], "si": si})
-        zdarzenia = wykryj_zdarzenia(przeliczone, stawy, warning, alarm)
-        return przeliczone, zdarzenia
+        return przelicz_si_i_zdarzenia(wyniki, ustawienia)
 
     def _katy(self, t, numer):
         """Kąty L/P dla każdego stawu (sinusoidy). Co 300 klatek brak kolana na 15 klatek."""
@@ -105,23 +103,6 @@ class PotokAtrapa(PotokBazowy):
                 "R": KAT_SRODKOWY + AMPLITUDA_R * math.sin(faza) - dodatek,
             }
         return katy
-
-    @staticmethod
-    def _si(katy):
-        """SI = |L−R| / (0.5·(L+R)) · 100 dla każdego stawu; total to średnia."""
-        si = {}
-        dostepne = []
-        for staw in DEFAULT_JOINTS:
-            dane = katy.get(staw)
-            if dane is None:
-                si[staw] = None
-                continue
-            l, r = dane["L"], dane["R"]
-            wartosc = abs(l - r) / (0.5 * (l + r)) * 100.0
-            si[staw] = wartosc
-            dostepne.append(wartosc)
-        si["total"] = sum(dostepne) / len(dostepne) if dostepne else None
-        return si
 
     def _landmarks(self, katy, numer):
         """12 punktów sylwetki w układzie 0–1 (x w prawo, y w dół). None = brak osoby."""
@@ -181,6 +162,45 @@ def srednia_si(si, stawy):
     si = si or {}
     wartosci = [si[staw] for staw in DEFAULT_JOINTS if staw in stawy and si.get(staw) is not None]
     return sum(wartosci) / len(wartosci) if wartosci else None
+
+
+def si_tymczasowe(katy):
+    """SI = |L−R| / (0.5·(L+R)) · 100 dla każdego stawu; total to średnia z tych, które są.
+
+    TYMCZASOWE: prosty wzór, żeby wykres i zdarzenia działały na prawdziwych kątach.
+    Do zastąpienia kodem analizy symetrii zespołu (osoba 2).
+    katy: {staw: {"L": kąt, "R": kąt} albo None}. Zwraca {staw: SI albo None, "total": średnia albo None}.
+    """
+    si = {}
+    dostepne = []
+    for staw in DEFAULT_JOINTS:
+        dane = (katy or {}).get(staw)
+        if dane is None:
+            si[staw] = None
+            continue
+        l, r = dane["L"], dane["R"]
+        srednia = 0.5 * (l + r)
+        if srednia <= 0:
+            si[staw] = None
+            continue
+        wartosc = abs(l - r) / srednia * 100.0
+        si[staw] = wartosc
+        dostepne.append(wartosc)
+    si["total"] = sum(dostepne) / len(dostepne) if dostepne else None
+    return si
+
+
+def przelicz_si_i_zdarzenia(wyniki, ustawienia):
+    """Średnia SI z wybranych stawów i zdarzenia dla całego filmu. Wspólne dla atrapy i CSV."""
+    stawy = analizowane_stawy(ustawienia)
+    warning, alarm = progi(ustawienia)
+    przeliczone = []
+    for wynik in wyniki:
+        si = dict(wynik["si"] or {})
+        si["total"] = srednia_si(wynik["si"], stawy)
+        przeliczone.append({"frame_idx": wynik["frame_idx"], "timestamp": wynik["timestamp"], "si": si})
+    zdarzenia = wykryj_zdarzenia(przeliczone, stawy, warning, alarm)
+    return przeliczone, zdarzenia
 
 
 def wykryj_zdarzenia(wyniki, stawy, warning, alarm):

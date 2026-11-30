@@ -31,6 +31,19 @@ Funkcja nie musi zapisywać CSV ani pokazywać okna z kamerą. Ma zwrócić wyni
 
 Po udanym podłączeniu usunięcie atrapy (`PotokAtrapa` i jej funkcje w `potok.py`). Odczyt CSV usuń, jeśli nie będzie już potrzebny.
 
+## CSV v2 (kąty z CSV)
+
+Adapter (`GUI/adapter_csv.py`) rozpoznaje wersję po kolumnach `*_kat_smooth`:
+- v1 (same punkty): szkielet, bez kątów i SI, bez zdarzeń.
+- v2 (punkty + 8 kątów `{strona}_{staw}_kat_smooth`): kąty trafiają do tabeli, a SI liczy potok.
+
+Konwencja zapisu (puste komórki zamiast `0`):
+- punkt z `x = 0` i `y = 0` to brak punktu (nie rysujemy go; `(0, 0)` to lewy górny róg),
+- kąt `0` to brak kąta, a staw bez jednej strony jest w całości brakiem,
+- brak osoby = puste komórki punktów.
+
+SI tymczasowe: funkcja `si_tymczasowe` w `GUI/potok.py` (wzór |L−R| / (0,5·(L+R)) · 100). Wykres, zdarzenia i kolory kółek korzystają z niej. Do zastąpienia kodem analizy symetrii osoby 2 w `PotokAnaliza` (zadanie 10d). Atrapa też z niej korzysta.
+
 ## Do ustalenia
 
 - Kto czyta film: program (OpenCV) czy kod analizy? Wystarczy, że dostanie klatki jako obraz.

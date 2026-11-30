@@ -228,12 +228,14 @@ class MainWindow(QMainWindow):
         self._etykieta_czasu.setText(tekst)
 
     def _opis_danych(self):
-        """Tekst o źródle danych, np. „Dane: nazwa.csv (328 klatek), bez kątów i SI”."""
+        """Tekst o źródle danych, np. „Dane: nazwa.csv (328 klatek), kąty z CSV, SI tymczasowe”."""
         info = self._info_danych
         if bezpieczny_odczyt(info, "typ") == "csv":
             tekst = f"Dane: {info['nazwa']} ({info['klatek']} klatek)"
-            if not info.get("ma_katy_i_si"):
-                tekst += ", bez kątów i SI"  # CSV ma tylko punkty, więc kółka stawów są szare
+            if info.get("ma_katy_i_si"):
+                tekst += ", kąty z CSV, SI tymczasowe"
+            else:
+                tekst += ", tylko punkty szkieletu"  # bez kątów kółka stawów są szare
         else:
             tekst = "Dane: atrapa"
         ostrzezenie = bezpieczny_odczyt(info, "ostrzezenie")

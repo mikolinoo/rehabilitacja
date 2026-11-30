@@ -1,6 +1,9 @@
 """Adapter: plik CSV z punktami szkieletu → wynik klatki w formacie GUI.
 
-Adapter tylko tłumaczy zapis. Kątów ani SI nie liczy, bo to zadanie zespołu.
+Obsługuje dwie wersje zapisu:
+- v1: tylko punkty (frame, time_s, {punkt}_x, {punkt}_y),
+- v2: punkty i kąty z kolumn {staw}_kat_smooth (left_ → L, right_ → R).
+Wersję rozpoznajemy po kolumnach *_kat_smooth. SI adapter nie liczy (liczy potok).
 Opis kolumn i formatu: docs/format_danych_gui.md.
 """
 
@@ -23,6 +26,11 @@ NAZWY_PUNKTOW = (
 )
 KOLUMNY_WYMAGANE = ("frame", "time_s") + tuple(f"{nazwa}_{os}" for nazwa in NAZWY_PUNKTOW for os in ("x", "y"))
 
+# Stawy z kątów (CSV v2). Nazwy jak w DEFAULT_JOINTS w GUI/gui_data_format.py.
+STAWY_KATOW = ("elbow", "shoulder", "hip", "knee")
+KOLUMNY_KATOW = tuple(f"{strona}_{staw}_kat_smooth" for staw in STAWY_KATOW for strona in ("left", "right"))
+
+
 class BladCsv(ValueError):
     """Plik CSV nie pasuje do oczekiwanego formatu. Komunikat trafia do paska stanu."""
 
@@ -37,7 +45,9 @@ def wczytaj_csv_landmarks(sciezka):
     with plik:
         czytnik = csv.DictReader(plik)  # każdy wiersz to słownik: nazwa kolumny → tekst komórki
         naglowki = czytnik.fieldnames or []
-        brak = [kolumna for kolumna in KOLUMNY_WYMAGANE if kolumna not in naglowki]
+        ma_katy = any(kolumna.endswith("_kat_smooth") for kolumna in naglowki)  # v2
+        wymagane = KOLUMNY_WYMAGANE + (KOLUMNY_KATOW if ma_katy else ())
+        brak = [kolumna for kolumna in wymagane if kolumna not in naglowki]
         if brak:
             raise BladCsv(f"w pliku brakuje kolumn: {', '.join(brak)}")
 
@@ -50,7 +60,7 @@ def wczytaj_csv_landmarks(sciezka):
                 continue  # pusty wiersz (same przecinki albo pusta linia) nic nie wnosi
             if nadmiar or any(tekst is None for tekst in wiersz.values()):
                 raise BladCsv(f"wiersz {numer_wiersza} ma inną liczbę kolumn niż nagłówek")
-            wynik = _wiersz_na_wynik(wiersz, numer_wiersza)
+            wynik = _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy)
             numer = wynik["frame_idx"]
             if numer in wyniki:
                 raise BladCsv(f"wiersz {numer_wiersza}: numer klatki {numer} powtarza się")
@@ -60,8 +70,8 @@ def wczytaj_csv_landmarks(sciezka):
         raise BladCsv("plik nie zawiera żadnych wierszy z danymi")
     return wyniki
 
-def _wiersz_na_wynik(wiersz, numer_wiersza):
-    """Zamienia jeden wiersz CSV na wynik klatki. Kąty i SI zostają None."""
+def _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy):
+    """Zamienia jeden wiersz CSV na wynik klatki. SI zostaje None (liczy je potok)."""
     numer = int(_liczba(wiersz["frame"], "frame", numer_wiersza))
     czas = _liczba(wiersz["time_s"], "time_s", numer_wiersza)
 
@@ -74,20 +84,43 @@ def _wiersz_na_wynik(wiersz, numer_wiersza):
         if x is None or y is None:
             # Połowa pary to uszkodzenie, a nie brak punktu, więc zgłaszamy błąd
             raise BladCsv(f"wiersz {numer_wiersza}: punkt {nazwa} ma tylko jedną współrzędną")
-        # Trzeci element to visibility. Zapis zespołu go nie ma, więc None (GUI rysuje wtedy punkt)
-        landmarks[nazwa] = (
-            _liczba(x, f"{nazwa}_x", numer_wiersza),
-            _liczba(y, f"{nazwa}_y", numer_wiersza),
-            None,
-        )
+        x = _liczba(x, f"{nazwa}_x", numer_wiersza)
+        y = _liczba(y, f"{nazwa}_y", numer_wiersza)
+        if x == 0 and y == 0:
+            # Konwencja osoby 1 (olaf/InzRehb2.py): odrzucony punkt zapisany jako "0","0".
+            # (0, 0) to lewy górny róg obrazu, więc to brak punktu, a nie prawdziwa pozycja.
+            continue
+        # Trzeci element to visibility. Zapis nie ma pewności punktu, więc None (GUI rysuje wtedy punkt)
+        landmarks[nazwa] = (x, y, None)
 
     return {
         "frame_idx": numer,
         "timestamp": czas,  # czas z zegara kamery, nie z numeru klatki (odstępy są nierówne)
-        "angles": None,
+        "angles": _katy_z_wiersza(wiersz, numer_wiersza) if ma_katy else None,
         "si": None,
         "landmarks": landmarks or None,  # cały wiersz bez punktów = brak osoby w kadrze
     }
+
+def _katy_z_wiersza(wiersz, numer_wiersza):
+    """Kąty w formacie GUI: {staw: {"L": ..., "R": ...}}.
+
+    Konwencja osoby 1: kąt 0 albo brak (pusta komórka) to brak wyniku.
+    Staw bez jednej ze stron jest w całości None, żeby nie liczyć SI z połowy danych.
+    """
+    katy = {}
+    for staw in STAWY_KATOW:
+        strony = {}
+        for strona_csv, strona in (("left", "L"), ("right", "R")):
+            kolumna = f"{strona_csv}_{staw}_kat_smooth"
+            tekst = _komorka(wiersz[kolumna])
+            if tekst is None:
+                break
+            kat = _liczba(tekst, kolumna, numer_wiersza)
+            if kat == 0:
+                break
+            strony[strona] = kat
+        katy[staw] = strony if len(strony) == 2 else None
+    return katy
 
 def _pusta(tekst):
     """True dla komórki pustej albo brakującej (None)."""
