@@ -14,11 +14,14 @@ Format jest wewnętrzny dla naszego programu. Zespół go nie musi znać: jego k
 | `timestamp` | liczba (sekundy) | czas klatki w nagraniu | tak |
 | `si` | słownik | symetria: `total` i wartości dla stawów | tak, dla wykresu |
 | `angles` | słownik albo `None` | kąty L/P w stawach, do tabeli | nie (zostanie `—`) |
+| `angles_sides` | słownik albo `None` | kąty każdej strony osobno (`left_elbow`, …), do oceny ćwiczenia | nie (ocena niedostępna) |
 | `landmarks` | słownik albo `None` | punkty ciała, do szkieletu | nie (brak szkieletu) |
 
 Brakujące pola nie wywracają programu: GUI pokazuje wtedy `—` albo nic nie rysuje. Ale wykres i zdarzenia działają tylko wtedy, gdy `si` jest podane.
 
-Dodatkowo, dla całego filmu, `przelicz_lekkie` musi zwrócić listę zdarzeń (może być pusta).
+`angles_sides` to kąty w formacie jak w CSV: klucze `left_elbow`, `right_elbow`, `left_shoulder`, `right_shoulder`, `left_hip`, `right_hip`, `left_knee`, `right_knee` (wartość albo `None`). Ocena ćwiczenia liczy widoczność po stronie, więc nie można jej zastąpić kątami już złączonymi w `angles`.
+
+Dodatkowo, dla całego filmu, `przelicz_lekkie` zwraca krotkę `(wykres, zdarzenia, ocena)`. Zdarzenia to lista (może być pusta). Ocena to słownik z `ocen_cwiczenie` (`GUI/ocena_cwiczenia.py`); gdy nie da się jej policzyć, ma `dostepna: False` i `powod`.
 
 ## Przykład wyniku jednej klatki
 
@@ -79,12 +82,12 @@ Okno przekazuje do potoku słownik `ustawienia`:
 ```python
 {
     "thresholds": {"warning": 10.0, "alarm": 20.0},   # progi SI w %
-    "exercise_type": "simultaneous",                  # albo "alternating"
     "joints": ["shoulder", "elbow", "hip", "knee"],   # wybrane stawy
+    "exercise": "zginanie_lokci",                     # ćwiczenie do oceny (klucz z CWICZENIA)
 }
 ```
 
-Zmiana progów lub stawów nie uruchamia analizy od nowa. Kod analizy dostaje tylko wyniki zapisane wcześniej i nowe ustawienia (patrz `przelicz_lekkie`).
+Zmiana progów, stawów lub ćwiczenia nie uruchamia analizy od nowa. Kod analizy dostaje tylko wyniki zapisane wcześniej i nowe ustawienia (patrz `przelicz_lekkie`). Wybór stawów nie wpływa na ocenę ćwiczenia, bo ocena ma własne stawy z wzorca.
 
 ## Dane z pliku CSV
 
@@ -94,9 +97,9 @@ Program może wczytać CSV z punktami zamiast liczyć je z obrazu. Plik musi mie
 - `time_s`: czas w sekundach (z zegara nagrania, nie `numer / fps`, bo odstępy mogą być nierówne),
 - `{nazwa}_x` i `{nazwa}_y` dla każdego z 12 punktów, np. `left_shoulder_x`, `left_shoulder_y`.
 
-Pusta para `x`/`y` oznacza brak punktu w tej klatce, a para `0`/`0` też (odrzucony punkt). Wersja v2 ma dodatkowo kolumny `{strona}_{staw}_kat_smooth` (kąty, `0` = brak). Bez nich (v1) kąty i SI są puste (`None`) i nie ma zdarzeń. Z kątami SI liczy potok tymczasowym wzorem (patrz `docs/integracja.md`).
+Pusta para `x`/`y` oznacza brak punktu w tej klatce, a para `0`/`0` też (odrzucony punkt). Plik musi mieć kolumny `{strona}_{staw}_kat_smooth` (kąty, `0` = brak); bez nich nie jest wczytywany. SI liczy potok tymczasowym wzorem (patrz `docs/integracja.md`).
 
-CSV o tej samej nazwie co film (np. `film.csv` obok `film.MP4`) wczytuje się automatycznie. Inny plik można wybrać przyciskiem „Wczytaj CSV…”.
+CSV o tej samej nazwie co film (np. `film.csv` obok `film.MP4`) wczytuje się automatycznie. Inny plik nie jest wczytywany; trzeba zmienić nazwę.
 
 ## Ograniczenia
 
