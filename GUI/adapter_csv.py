@@ -102,21 +102,29 @@ def _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy):
     }
 
 def _katy_z_wiersza(wiersz, numer_wiersza):
+    """Kąty z wiersza CSV w formacie GUI (zamiana w katy_w_formacie_gui)."""
+    wartosci = {}
+    for staw in STAWY_KATOW:
+        for strona_csv in ("left", "right"):
+            kolumna = f"{strona_csv}_{staw}_kat_smooth"
+            tekst = _komorka(wiersz[kolumna])
+            wartosci[f"{strona_csv}_{staw}"] = None if tekst is None else _liczba(tekst, kolumna, numer_wiersza)
+    return katy_w_formacie_gui(wartosci)
+
+
+def katy_w_formacie_gui(wartosci):
     """Kąty w formacie GUI: {staw: {"L": ..., "R": ...}}.
 
-    Konwencja osoby 1: kąt 0 albo brak (pusta komórka) to brak wyniku.
-    Staw bez jednej ze stron jest w całości None, żeby nie liczyć SI z połowy danych.
+    wartosci: {"left_elbow": kąt albo None, ...}. Wspólne dla CSV i MediaPipe.
+    Kąt 0 albo brak to brak wyniku. Staw bez jednej ze stron jest w całości None,
+    żeby nie liczyć SI z połowy danych.
     """
     katy = {}
     for staw in STAWY_KATOW:
         strony = {}
         for strona_csv, strona in (("left", "L"), ("right", "R")):
-            kolumna = f"{strona_csv}_{staw}_kat_smooth"
-            tekst = _komorka(wiersz[kolumna])
-            if tekst is None:
-                break
-            kat = _liczba(tekst, kolumna, numer_wiersza)
-            if kat == 0:
+            kat = wartosci.get(f"{strona_csv}_{staw}")
+            if kat is None or kat == 0:
                 break
             strony[strona] = kat
         katy[staw] = strony if len(strony) == 2 else None

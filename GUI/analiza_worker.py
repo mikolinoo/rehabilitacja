@@ -7,7 +7,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from GUI.adapter_csv import BladCsv
-from GUI.potok import PotokAtrapa, analizowane_stawy, srednia_si, wybierz_potok
+from GUI.potok import BLAD_IMPORTU_MEDIAPIPE, PotokAtrapa, wybierz_potok
 
 FPS_DOMYSLNY = 30  # gdy plik nie podaje fps albo nie ma pliku
 BUDZET_PORCJI_S = 0.02  # ile analiza pracuje naraz, zanim odda pętlę zdarzeń
@@ -19,6 +19,7 @@ class AnalizaWorker(QObject):
 
     source_opened = Signal(dict)  # fps, liczba klatek, długość
     frame_processed = Signal(np.ndarray, dict)  # klatka BGR i wynik klatki
+    brak_wynikow = Signal()  # wyświetlana klatka nie ma zapamiętanego wyniku
     analiza_start = Signal(int)  # liczba klatek do analizy
     postep = Signal(int)  # ile klatek już przeanalizowano
     analiza_zakonczona = Signal(bool)  # True: gotowe; False: anulowana albo błąd
@@ -39,9 +40,10 @@ class AnalizaWorker(QObject):
         self._ustawienia = {}
         self._potok = PotokAtrapa()
         self._ostrzezenie_csv = None
-        self._wyniki_surowe = None  # wyniki całego filmu; None przed końcem analizy
-        self._wyniki_w_toku = []
+        self._wyniki_surowe = None  # pełne wyniki całego filmu {frame_idx: wynik}; None, gdy brak
+        self._wyniki_w_toku = {}  # wyniki analizy w trakcie
         self._analiza_numer = 0  # numer następnej klatki do analizy
+        self._ostatnio_pokazana = None  # numer klatki wysłanej do GUI; po końcu analizy wysyłamy ją ponownie
 
         self._timer = QTimer(self)  # odtwarzanie: co 1/fps
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -68,11 +70,11 @@ class AnalizaWorker(QObject):
         except BladCsv as blad:
             self.error.emit(str(blad))
             return
+        self._zakonczy_potok()
         self._potok = potok
         self._ostrzezenie_csv = None
         self._wyslij_zrodlo()
         self._zacznij_analize()
-        self.seek(max(self._klatka - 1, 0))
 
     @Slot()
     def start(self):
@@ -100,6 +102,7 @@ class AnalizaWorker(QObject):
         self._timer.stop()
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         self._klatka = 0
+        self._ostatnio_pokazana = None
         if self._wyniki_surowe is not None:
             self._przelicz_i_wyslij()
         else:
@@ -121,7 +124,7 @@ class AnalizaWorker(QObject):
             # OpenCV może przeskoczyć do klatki kluczowej, więc numer bierzemy z pliku
             numer_faktyczny = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
             self._klatka = numer_faktyczny + 1
-            self.frame_processed.emit(ramka, self._wynik_klatki(ramka, numer_faktyczny))
+            self._wyslij_klatke(ramka, numer_faktyczny)
         except Exception as blad:
             self.error.emit(f"Przewijanie: {blad}")
 
@@ -140,6 +143,7 @@ class AnalizaWorker(QObject):
         self._timer.stop()
         self._zatrzymaj_analize()
         self._zwolnij_plik()
+        self._zakonczy_potok()
 
     # Otwieranie pliku
     def _otworz(self, sciezka):
@@ -165,6 +169,8 @@ class AnalizaWorker(QObject):
         self._liczba_klatek = liczba_klatek
         self._timer.setInterval(max(1, round(1000 / self._fps)))
         self._klatka = 0
+        self._ostatnio_pokazana = None
+        self._zakonczy_potok()
         self._wybierz_potok_dla(sciezka)
         self.source_opened.emit(
             {
@@ -185,6 +191,12 @@ class AnalizaWorker(QObject):
         except BladCsv as blad:
             self._potok = PotokAtrapa()
             self._ostrzezenie_csv = str(blad)
+        if isinstance(self._potok, PotokAtrapa) and BLAD_IMPORTU_MEDIAPIPE:
+            self._ostrzezenie_csv = f"brak MediaPipe ({BLAD_IMPORTU_MEDIAPIPE}), dane zmyślone"
+
+    def _zakonczy_potok(self):
+        """Zwalnia zasoby bieżącego potoku, zanim zostanie zastąpiony albo zamknięte okno."""
+        self._potok.zakoncz()
 
     def _wyslij_zrodlo(self):
         """Wysyła GUI informację o źródle danych i ewentualnym ostrzeżeniu."""
@@ -209,18 +221,24 @@ class AnalizaWorker(QObject):
             liczba += 1
         return liczba
 
-    # Analiza całego filmu, porcjami
+    # Analiza całego filmu, porcjami. Jedyne miejsce, gdzie potok liczy klatki.
     def _zacznij_analize(self):
         self._zatrzymaj_analize()
         self._timer.stop()
         self._wyniki_surowe = None
+        try:
+            self._potok.rozpocznij()
+        except Exception as blad:  # np. brak modelu MediaPipe i brak sieci do jego pobrania
+            self.error.emit(f"Nie udało się uruchomić analizy: {blad}")
+            self.analiza_zakonczona.emit(False)
+            return
         cap = cv2.VideoCapture(self._sciezka)
         if not cap.isOpened():
             self.error.emit(f"Nie udało się ponownie otworzyć pliku do analizy: {self._sciezka}")
             return
         self._cap_analizy = cap
         self._analiza_numer = 0
-        self._wyniki_w_toku = []
+        self._wyniki_w_toku = {}
         self.analiza_start.emit(self._liczba_klatek)
         self._timer_analizy.start()
 
@@ -236,8 +254,7 @@ class AnalizaWorker(QObject):
                 if not ok:
                     raise RuntimeError(f"nie udało się odczytać klatki {self._analiza_numer}")
                 numer = self._analiza_numer
-                wynik = self._potok.analizuj_klatke(ramka, numer, numer / self._fps)
-                self._wyniki_w_toku.append({"frame_idx": numer, "timestamp": wynik["timestamp"], "si": wynik["si"]})
+                self._wyniki_w_toku[numer] = self._potok.analizuj_klatke(ramka, numer, numer / self._fps)
                 self._analiza_numer += 1
                 if self._analiza_numer % KROK_POSTEPU == 0:
                     self.postep.emit(self._analiza_numer)
@@ -251,9 +268,12 @@ class AnalizaWorker(QObject):
         self._cap_analizy.release()
         self._cap_analizy = None
         self._wyniki_surowe = self._wyniki_w_toku
-        self._wyniki_w_toku = []
+        self._wyniki_w_toku = {}
         self.postep.emit(self._analiza_numer)
         self._przelicz_i_wyslij()
+        # Klatka pokazana przed analizą (np. po wczytaniu CSV) dostaje teraz swój wynik
+        if self._ostatnio_pokazana is not None:
+            self.seek(self._ostatnio_pokazana)
         self.analiza_zakonczona.emit(True)
 
     def _zatrzymaj_analize(self):
@@ -262,12 +282,12 @@ class AnalizaWorker(QObject):
         if self._cap_analizy is not None:
             self._cap_analizy.release()
             self._cap_analizy = None
-        self._wyniki_w_toku = []
+        self._wyniki_w_toku = {}
 
     def _przelicz_i_wyslij(self):
-        """Część lekka na zapisanych wynikach; wysyła wykres i zdarzenia."""
+        """Część lekka na zapamiętanych wynikach; wysyła wykres i zdarzenia."""
         try:
-            wyniki, zdarzenia = self._potok.przelicz_lekkie(self._wyniki_surowe, self._ustawienia)
+            wyniki, zdarzenia = self._potok.przelicz_lekkie(list(self._wyniki_surowe.values()), self._ustawienia)
         except Exception as blad:
             self.error.emit(f"Przeliczenie wyników: {blad}")
             return
@@ -275,7 +295,7 @@ class AnalizaWorker(QObject):
         for zdarzenie in zdarzenia:
             self.event_detected.emit(zdarzenie)
 
-    # Odtwarzanie
+    # Odtwarzanie: obraz z pliku, wynik z zapamiętanej analizy (bez liczenia)
     def _krok(self):
         """Wysyła kolejną klatkę (wywoływane przez budzik)."""
         try:
@@ -287,15 +307,27 @@ class AnalizaWorker(QObject):
                     self._timer.stop()
                     self.finished.emit()
                     return
-            self.frame_processed.emit(ramka, self._wynik_klatki(ramka, self._klatka))
+            self._wyslij_klatke(ramka, self._klatka)
             self._klatka += 1
         except Exception as blad:
             self._timer.stop()
-            self.error.emit(f"Atrapa potoku: {blad}")
+            self.error.emit(f"Odtwarzanie: {blad}")
 
-    def _wynik_klatki(self, ramka, numer):
-        """Wynik klatki z potoku, ze średnią SI z wybranych stawów."""
-        wynik = self._potok.analizuj_klatke(ramka, numer, numer / self._fps)
-        if wynik.get("si") is not None:
-            wynik["si"]["total"] = srednia_si(wynik["si"], analizowane_stawy(self._ustawienia))
-        return wynik
+    def _wyslij_klatke(self, ramka, numer):
+        """Wysyła klatkę z zapamiętanym wynikiem. Bez wyniku – klatka z pustym wynikiem i komunikatem."""
+        wynik = self._wyniki_surowe.get(numer) if self._wyniki_surowe is not None else None
+        if wynik is None:
+            self.brak_wynikow.emit()
+            wynik = {"frame_idx": numer, "timestamp": round(numer / self._fps, 3), "angles": None, "si": None, "landmarks": None}
+        else:
+            wynik = _kopia_dla_gui(wynik)
+        self._ostatnio_pokazana = numer
+        self.frame_processed.emit(ramka, wynik)
+
+
+def _kopia_dla_gui(wynik):
+    """Kopia wyniku dla GUI. Osobna kopia si, bo przelicz_lekkie zmienia si.total w zapamiętanym wyniku."""
+    kopia = dict(wynik)
+    if wynik.get("si") is not None:
+        kopia["si"] = dict(wynik["si"])
+    return kopia

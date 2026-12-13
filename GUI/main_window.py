@@ -25,8 +25,7 @@ from GUI.szkielet import kolory_stawow, rysuj_szkielet
 from GUI.timeline_widget import TimelineWidget
 from GUI.video_widget import VideoWidget
 
-# Ile wyników trzymamy w pamięci (wykres i zapis przebiegu). To 60 minut przy 30 klatkach/s.
-# Zmiana tej jednej liczby wystarczy, żeby zmienić długość zapamiętanego przebiegu.
+# Ile wyników trzymamy w pamięci, gdy nie znamy długości filmu (np. kamera). Dla filmu limit to jego liczba klatek.
 MAX_PUNKTOW = 30 * 60 * 60
 
 # Domyślny folder okna wyboru pliku: <projekt>/data
@@ -65,6 +64,7 @@ class MainWindow(QMainWindow):
         self.resize(1100, 700)
 
         self._wyniki = {}  # {numer klatki: wynik}; najstarszy wpis jest pierwszy
+        self._limit_wynikow = MAX_PUNKTOW  # ustawiany na liczbę klatek, gdy worker potwierdzi film
         self._zdarzenia = {}  # {(staw, start): zdarzenie}
         self._wyniki_zmienione = False  # czy wykres trzeba przerysować przy najbliższym odświeżeniu
         self._biezaca_klatka = 0  # numer klatki, którą właśnie pokazujemy
@@ -236,6 +236,8 @@ class MainWindow(QMainWindow):
                 tekst += ", kąty z CSV, SI tymczasowe"
             else:
                 tekst += ", tylko punkty szkieletu"  # bez kątów kółka stawów są szare
+        elif bezpieczny_odczyt(info, "typ") == "mediapipe":
+            tekst = "Dane: MediaPipe, kąty i SI tymczasowe"
         else:
             tekst = "Dane: atrapa"
         ostrzezenie = bezpieczny_odczyt(info, "ostrzezenie")
@@ -265,6 +267,7 @@ class MainWindow(QMainWindow):
         self._worker.source_opened.connect(self._na_zrodlo)
         self._worker.dane_zrodla.connect(self._na_dane_zrodla)
         self._worker.frame_processed.connect(self._na_klatke)
+        self._worker.brak_wynikow.connect(self._na_brak_wynikow)
         self._worker.analiza_start.connect(self._na_analiza_start)
         self._worker.postep.connect(self._na_postep)
         self._worker.analiza_zakonczona.connect(self._na_analiza_zakonczona)
@@ -378,6 +381,8 @@ class MainWindow(QMainWindow):
         self._fps = info["fps"]
         self._dlugosc = info["duration"]
         self._liczba_klatek = info["frame_count"]
+        # Cały film ma się zmieścić w buforze, inaczej wykres straci początek przy długich filmach
+        self._limit_wynikow = max(MAX_PUNKTOW, self._liczba_klatek)
         self._timeline.ustaw_zakres_czasu(self._dlugosc)
         self._suwak.ustaw_zakres(self._liczba_klatek, self._fps)
         self._film_gotowy = True
@@ -437,7 +442,7 @@ class MainWindow(QMainWindow):
     def _zapisz_wynik(self, numer, wynik):
         self._wyniki[numer] = wynik  # nadpisuje wpis, jeśli ta klatka już była
         self._wyniki_zmienione = True
-        if len(self._wyniki) > MAX_PUNKTOW:
+        if len(self._wyniki) > self._limit_wynikow:
             # Usuwamy najstarszy wpis (pierwszy w kolejności dodawania), żeby pamięć nie rosła bez końca
             del self._wyniki[next(iter(self._wyniki))]
 
@@ -463,6 +468,9 @@ class MainWindow(QMainWindow):
         # Średnią SI i zdarzenia przelicza worker i sam wysyła nowy wynik, więc bufor tu nie jest czyszczony
         self._panel.ustaw_stawy(stawy)
         self.sygnal_ustawienia.emit(ustawienia)
+
+    def _na_brak_wynikow(self):
+        self.statusBar().showMessage("Brak wyników dla tej klatki – Reset uruchomi analizę od nowa")
 
     def _na_zdarzenie(self, zdarzenie):
         staw = bezpieczny_odczyt(zdarzenie, "joint")

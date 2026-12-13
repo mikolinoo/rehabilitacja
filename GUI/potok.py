@@ -8,9 +8,18 @@ import math
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from GUI.adapter_csv import BladCsv, wczytaj_csv_landmarks
+from GUI.adapter_csv import BladCsv, katy_w_formacie_gui, wczytaj_csv_landmarks
 from GUI.gui_data_format import DEFAULT_JOINTS
 from GUI.kolory import PROG_ALARMU_DOMYSLNY, PROG_OSTRZEZENIA_DOMYSLNY
+
+# Kod analizy osoby 1 (MediaPipe). Bez biblioteki program działa na atrapie, a komunikat idzie do paska stanu.
+try:
+    from olaf.InzRehb3 import AnalizatorPozy
+
+    BLAD_IMPORTU_MEDIAPIPE = None
+except ImportError as _blad:
+    AnalizatorPozy = None
+    BLAD_IMPORTU_MEDIAPIPE = str(_blad)
 
 MIN_CZAS_ZDARZENIA_S = 0.3  # krótsze zdarzenia pomijamy
 
@@ -23,7 +32,12 @@ POCZATEK_EPIZODU_S = 5.0
 
 
 class PotokBazowy(ABC):
-    """Interfejs potoku: metody, które musi mieć każda wersja analizy."""
+    """Interfejs potoku: metody, które musi mieć każda wersja analizy.
+
+    analizuj_klatke dostaje kolejne klatki w kolejności, raz na klatkę (tylko w analizie całego filmu).
+    Potok może mieć stan (np. filtr wygładzający, licznik czasu), więc rozpocznij() go zeruje przed
+    nową analizą, a zakoncz() zwalnia zasoby.
+    """
 
     @abstractmethod
     def opis_zrodla(self):
@@ -35,7 +49,16 @@ class PotokBazowy(ABC):
 
     @abstractmethod
     def przelicz_lekkie(self, wyniki, ustawienia):
-        """Średnia SI i zdarzenia z wyników całego filmu. Zwraca (wyniki, zdarzenia)."""
+        """Średnia SI i zdarzenia z wyników całego filmu. Zwraca (wyniki, zdarzenia).
+
+        Ustawia si["total"] w przekazanych (zapamiętanych) wynikach. Zwrócone wyniki to osobne kopie do wykresu.
+        """
+
+    def rozpocznij(self):
+        """Wołane przed każdą nową analizą filmu. Domyślnie nic nie robi."""
+
+    def zakoncz(self):
+        """Wołane, gdy potok przestaje być potrzebny (nowy plik, zamknięcie okna). Domyślnie nic nie robi."""
 
 
 class PotokCsv(PotokBazowy):
@@ -59,8 +82,41 @@ class PotokCsv(PotokBazowy):
         return wynik
 
     def przelicz_lekkie(self, wyniki, ustawienia):
-        if not self._ma_katy:
-            return list(wyniki), []
+        return przelicz_si_i_zdarzenia(wyniki, ustawienia)
+
+
+class PotokAnaliza(PotokBazowy):
+    """Film liczony przez MediaPipe (kod osoby 1). Analizator powstaje w rozpocznij(), a zamyka się w zakoncz()."""
+
+    def __init__(self):
+        self._analizator = None
+
+    def opis_zrodla(self):
+        return {"typ": "mediapipe", "nazwa": None, "klatek": None, "ma_katy_i_si": True}
+
+    def rozpocznij(self):
+        # Nowa analiza = nowy analizator, bo MediaPipe w trybie VIDEO wymaga rosnących znaczników czasu
+        self.zakoncz()
+        self._analizator = AnalizatorPozy()
+
+    def zakoncz(self):
+        if self._analizator is not None:
+            self._analizator.zamknij()
+            self._analizator = None
+
+    def analizuj_klatke(self, klatka, frame_idx, czas_s):
+        # Ten sam czas w ms co w CSV osoby 1: int((numer / fps) * 1000)
+        wynik = self._analizator.przetworz_klatke(klatka, int(czas_s * 1000))
+        katy = katy_w_formacie_gui(wynik["angles"])
+        return {
+            "frame_idx": frame_idx,
+            "timestamp": round(czas_s, 3),
+            "angles": katy,
+            "si": si_tymczasowe(katy),
+            "landmarks": wynik["landmarks"],
+        }
+
+    def przelicz_lekkie(self, wyniki, ustawienia):
         return przelicz_si_i_zdarzenia(wyniki, ustawienia)
 
 
@@ -191,11 +247,17 @@ def si_tymczasowe(katy):
 
 
 def przelicz_si_i_zdarzenia(wyniki, ustawienia):
-    """Średnia SI z wybranych stawów i zdarzenia dla całego filmu. Wspólne dla atrapy i CSV."""
+    """Średnia SI z wybranych stawów i zdarzenia dla całego filmu. Wspólne dla atrapy i CSV.
+
+    Zapisuje si["total"] w przekazanych wynikach (żeby odtwarzanie czytało aktualną wartość),
+    a zwraca osobne lekkie kopie dla wykresu.
+    """
     stawy = analizowane_stawy(ustawienia)
     warning, alarm = progi(ustawienia)
     przeliczone = []
     for wynik in wyniki:
+        if wynik["si"] is not None:
+            wynik["si"]["total"] = srednia_si(wynik["si"], stawy)
         si = dict(wynik["si"] or {})
         si["total"] = srednia_si(wynik["si"], stawy)
         przeliczone.append({"frame_idx": wynik["frame_idx"], "timestamp": wynik["timestamp"], "si": si})
@@ -245,11 +307,11 @@ def _dodaj_jesli_dlugie(zdarzenia, staw, zdarzenie, koniec, alarm):
 
 
 def wybierz_potok(sciezka_filmu, sciezka_csv=None):
-    """Wybiera potok: CSV obok filmu (lub podany) → PotokCsv, brak → PotokAtrapa."""
+    """Wybiera potok: CSV obok filmu (lub podany) → PotokCsv, brak → PotokAnaliza (w razie braku MediaPipe – atrapa)."""
     if sciezka_csv is None:
         kandydat = Path(sciezka_filmu).with_suffix(".csv")
         if not kandydat.is_file():
-            return PotokAtrapa()
+            return PotokAnaliza() if AnalizatorPozy is not None else PotokAtrapa()
         sciezka_csv = kandydat
     nazwa = Path(sciezka_csv).name
     try:
