@@ -77,7 +77,7 @@ class TimelineWidget(pg.PlotWidget):
         self.setBackground("w")
         self.showGrid(x=True, y=True, alpha=0.3)
         self.setLabel("bottom", "Czas", units="s")
-        self.setLabel("left", "Wskaźnik symetrii SI", units="%")
+        self.setLabel("left", "SI (0 % = symetria)", units="%")
 
         # Linia zerowa = 0 % (pełna symetria)
         self.addItem(pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen(color="#555555", width=1)))

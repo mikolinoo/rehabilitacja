@@ -7,3 +7,4 @@ __pycache__/
 *.md
 !docs/integracja.md
 !docs/format_danych_gui.md
+*.task

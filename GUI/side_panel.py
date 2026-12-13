@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from GUI.gui_data_format import DEFAULT_JOINTS, bezpieczny_odczyt
+from GUI.gui_data_format import DEFAULT_JOINTS, bezpieczny_odczyt, formatuj_czas
 from GUI.kolory import (
     KOLORY,
     POZIOM_ALARM,
@@ -46,10 +46,7 @@ def formatuj(wartosc, miejsca):
 
 def formatuj_czas_ostrzezenia(sekundy):
     """Czas w formacie mm:ss.s do listy ostrzeżeń. None zamienia na „—”."""
-    if sekundy is None:
-        return BRAK
-    minuty, reszta = divmod(sekundy, 60)
-    return f"{int(minuty):02d}:{reszta:04.1f}"
+    return BRAK if sekundy is None else formatuj_czas(sekundy)
 
 
 class SidePanel(QWidget):
@@ -66,7 +63,7 @@ class SidePanel(QWidget):
         self._analizowane = set(DEFAULT_JOINTS)  # stawy, które użytkownik wybrał do analizy
 
         # Napis na górze z symetrią ogólną; tło zmienia kolor wg progów
-        self._etykieta_total = QLabel(f"Symetria ogólna: {BRAK}")
+        self._etykieta_total = QLabel(f"SI ogólne (0 % = symetria): {BRAK}")
         self._etykieta_total.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         # Tabela: wiersze = stawy z DEFAULT_JOINTS, kolumny = NAGLOWKI
@@ -109,7 +106,7 @@ class SidePanel(QWidget):
 
         total = bezpieczny_odczyt(wynik, "si", "total")
         _, (tlo, tekst_kolor), _ = ocena_si(total, self._warning, self._alarm)
-        self._etykieta_total.setText(f"Symetria ogólna: {formatuj(total, 1)} %")
+        self._etykieta_total.setText(f"SI ogólne (0 % = symetria): {formatuj(total, 1)} %")
         self._etykieta_total.setStyleSheet(
             f"background-color: {tlo}; color: {tekst_kolor}; font-size: 18px; font-weight: bold; padding: 8px;"
         )

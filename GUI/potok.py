@@ -4,26 +4,32 @@ Każdy potok ma: analizuj_klatke (wynik jednej klatki) i przelicz_lekkie (średn
 Wybór potoku: wybierz_potok.
 """
 
-import math
 from abc import ABC, abstractmethod
 from pathlib import Path
 
 from GUI.adapter_csv import BladCsv, wczytaj_csv_landmarks
 from GUI.gui_data_format import DEFAULT_JOINTS
 from GUI.kolory import PROG_ALARMU_DOMYSLNY, PROG_OSTRZEZENIA_DOMYSLNY
+from GUI.ocena_cwiczenia import DOMYSLNE_CWICZENIE, ocen_cwiczenie
+
+# Kod analizy osoby 1 (MediaPipe). Bez biblioteki analiza zgłasza błąd przy starcie.
+try:
+    from olaf.InzRehb3 import AnalizatorPozy
+
+    BLAD_IMPORTU_MEDIAPIPE = None
+except ImportError as _blad:
+    AnalizatorPozy = None
+    BLAD_IMPORTU_MEDIAPIPE = str(_blad)
 
 MIN_CZAS_ZDARZENIA_S = 0.3  # krótsze zdarzenia pomijamy
 
-# Parametry atrapy (wymyślone)
-KAT_SRODKOWY = 120.0
-AMPLITUDA_L = 40.0
-AMPLITUDA_R = 25.0
-OKRES_EPIZODU_S = 8.0
-POCZATEK_EPIZODU_S = 5.0
-
-
 class PotokBazowy(ABC):
-    """Interfejs potoku: metody, które musi mieć każda wersja analizy."""
+    """Interfejs potoku: metody, które musi mieć każda wersja analizy.
+
+    analizuj_klatke dostaje kolejne klatki w kolejności, raz na klatkę (tylko w analizie całego filmu).
+    Potok może mieć stan (np. filtr wygładzający, licznik czasu), więc rozpocznij() go zeruje przed
+    nową analizą, a zakoncz() zwalnia zasoby.
+    """
 
     @abstractmethod
     def opis_zrodla(self):
@@ -35,114 +41,107 @@ class PotokBazowy(ABC):
 
     @abstractmethod
     def przelicz_lekkie(self, wyniki, ustawienia):
-        """Średnia SI i zdarzenia z wyników całego filmu. Zwraca (wyniki, zdarzenia)."""
+        """Średnia SI, zdarzenia i ocena ćwiczenia z wyników całego filmu. Zwraca (wyniki, zdarzenia, ocena).
+
+        Ustawia si["total"] w przekazanych (zapamiętanych) wynikach. Zwrócone wyniki to osobne kopie do wykresu.
+        """
+
+    def rozpocznij(self):
+        """Wołane przed każdą nową analizą filmu. Domyślnie nic nie robi."""
+
+    def zakoncz(self):
+        """Wołane, gdy potok przestaje być potrzebny (nowy plik, zamknięcie okna). Domyślnie nic nie robi."""
+
+
+def katy_po_stronach(wartosci):
+    """Kąty stron osobno: {"left_elbow": kąt albo None, ...}. Kąt 0 albo brak to None (konwencja CSV)."""
+    return {klucz: None if kat is None or kat == 0 else kat for klucz, kat in wartosci.items()}
+
+
+def katy_w_formacie_gui(wartosci):
+    """Kąty w formacie GUI: {staw: {"L": ..., "R": ...}}.
+
+    wartosci: {"left_elbow": kąt albo None, ...}. Wspólne dla CSV i MediaPipe.
+    Kąt 0 albo brak to brak wyniku. Staw bez jednej ze stron jest w całości None,
+    żeby nie liczyć SI z połowy danych.
+    """
+    katy = {}
+    for staw in DEFAULT_JOINTS:
+        strony = {}
+        for strona_csv, strona in (("left", "L"), ("right", "R")):
+            kat = wartosci.get(f"{strona_csv}_{staw}")
+            if kat is None or kat == 0:
+                break
+            strony[strona] = kat
+        katy[staw] = strony if len(strony) == 2 else None
+    return katy
+
+
+def wynik_gui(frame_idx, timestamp, surowy):
+    """Wynik klatki w formacie GUI z surowych kątów i punktów (MediaPipe albo CSV).
+
+    angles_sides: kąty każdej strony osobno (do oceny ćwiczenia, bo ta liczy widoczność po stronie).
+    """
+    strony = katy_po_stronach(surowy["angles"])
+    katy = katy_w_formacie_gui(strony)
+    return {
+        "frame_idx": frame_idx,
+        "timestamp": timestamp,
+        "angles": katy,
+        "angles_sides": strony,
+        "si": si_tymczasowe(katy),
+        "landmarks": surowy["landmarks"],
+    }
 
 
 class PotokCsv(PotokBazowy):
-    """Punkty z CSV. Kąty są tylko w CSV v2; wtedy SI liczy si_tymczasowe."""
+    """Punkty i kąty z CSV. SI liczy si_tymczasowe."""
 
     def __init__(self, dane, nazwa):
-        self._dane = dane  # {numer klatki: wynik}
+        self._dane = {numer: wynik_gui(numer, surowy["timestamp"], surowy) for numer, surowy in dane.items()}
         self._nazwa = nazwa
-        self._ma_katy = any(wynik["angles"] is not None for wynik in dane.values())
 
     def opis_zrodla(self):
-        return {"typ": "csv", "nazwa": self._nazwa, "klatek": len(self._dane), "ma_katy_i_si": self._ma_katy}
+        return {"typ": "csv", "nazwa": self._nazwa, "klatek": len(self._dane), "ma_katy_i_si": True}
 
     def analizuj_klatke(self, klatka, frame_idx, czas_s):
         wiersz = self._dane.get(frame_idx)
         if wiersz is None:
             return {"frame_idx": frame_idx, "timestamp": round(czas_s, 3), "angles": None, "si": None, "landmarks": None}
-        wynik = dict(wiersz)
-        if self._ma_katy and wynik["angles"] is not None:
-            wynik["si"] = si_tymczasowe(wynik["angles"])
-        return wynik
+        return dict(wiersz)
 
     def przelicz_lekkie(self, wyniki, ustawienia):
-        if not self._ma_katy:
-            return list(wyniki), []
-        return przelicz_si_i_zdarzenia(wyniki, ustawienia)
+        return przelicz_czesc_lekka(wyniki, ustawienia)
 
 
-class PotokAtrapa(PotokBazowy):
-    """Dane zmyślone: sinusoidy kątów, SI i punkty sylwetki. Obrazu nie czyta."""
+class PotokAnaliza(PotokBazowy):
+    """Film liczony przez MediaPipe (kod osoby 1). Analizator powstaje w rozpocznij(), a zamyka się w zakoncz()."""
+
+    def __init__(self):
+        self._analizator = None
 
     def opis_zrodla(self):
-        return {"typ": "atrapa", "nazwa": None, "klatek": None, "ma_katy_i_si": True}
+        return {"typ": "mediapipe", "nazwa": None, "klatek": None, "ma_katy_i_si": True}
+
+    def rozpocznij(self):
+        if AnalizatorPozy is None:
+            raise RuntimeError(f"brak MediaPipe ({BLAD_IMPORTU_MEDIAPIPE})")
+        # Nowa analiza = nowy analizator, bo MediaPipe w trybie VIDEO wymaga rosnących znaczników czasu
+        self.zakoncz()
+        self._analizator = AnalizatorPozy()
+
+    def zakoncz(self):
+        if self._analizator is not None:
+            self._analizator.zamknij()
+            self._analizator = None
 
     def analizuj_klatke(self, klatka, frame_idx, czas_s):
-        katy = self._katy(czas_s, frame_idx)
-        si = si_tymczasowe(katy)
-        return {
-            "frame_idx": frame_idx,
-            "timestamp": round(czas_s, 3),
-            "angles": katy,
-            "si": si,
-            "landmarks": self._landmarks(katy, frame_idx),
-        }
+        # Ten sam czas w ms co w CSV osoby 1: int((numer / fps) * 1000)
+        surowy = self._analizator.przetworz_klatke(klatka, int(czas_s * 1000))
+        return wynik_gui(frame_idx, round(czas_s, 3), surowy)
 
     def przelicz_lekkie(self, wyniki, ustawienia):
-        return przelicz_si_i_zdarzenia(wyniki, ustawienia)
-
-    def _katy(self, t, numer):
-        """Kąty L/P dla każdego stawu (sinusoidy). Co 300 klatek brak kolana na 15 klatek."""
-        cykl_t = t % OKRES_EPIZODU_S
-        dodatek = 0.0
-        if cykl_t >= POCZATEK_EPIZODU_S:
-            dlugosc = OKRES_EPIZODU_S - POCZATEK_EPIZODU_S
-            dodatek = 30.0 * math.sin(math.pi * (cykl_t - POCZATEK_EPIZODU_S) / dlugosc)
-
-        katy = {}
-        for i, staw in enumerate(DEFAULT_JOINTS):
-            faza = 2 * math.pi * 0.25 * t + i * 0.7
-            if staw == "knee" and (numer % 300) in range(60, 75):
-                katy[staw] = None
-                continue
-            katy[staw] = {
-                "L": KAT_SRODKOWY + AMPLITUDA_L * math.sin(faza),
-                "R": KAT_SRODKOWY + AMPLITUDA_R * math.sin(faza) - dodatek,
-            }
-        return katy
-
-    def _landmarks(self, katy, numer):
-        """12 punktów sylwetki w układzie 0–1 (x w prawo, y w dół). None = brak osoby."""
-        if (numer % 450) in range(400, 430):
-            return None
-        widocznosc = 0.95
-        punkty = {}
-        for strona, znak in (("left", 1.0), ("right", -1.0)):
-            x_bark = 0.5 + znak * 0.08
-            punkty[f"{strona}_shoulder"] = (x_bark, 0.30, widocznosc)
-            punkty[f"{strona}_hip"] = (0.5 + znak * 0.05, 0.55, widocznosc)
-            punkty[f"{strona}_knee"] = (0.5 + znak * 0.05, 0.75, widocznosc)
-            punkty[f"{strona}_ankle"] = (0.5 + znak * 0.04, 0.93, widocznosc)
-            alfa = math.radians(180.0 - self._kat_lokcia(katy, strona))
-            punkty[f"{strona}_elbow"] = (x_bark, 0.42, widocznosc)
-            punkty[f"{strona}_wrist"] = (
-                x_bark + znak * 0.12 * math.sin(alfa),
-                0.42 + 0.12 * math.cos(alfa),
-                widocznosc,
-            )
-
-        # Testy odporności GUI w różnych miejscach cyklu 300 klatek
-        w_cyklu = numer % 300
-        if w_cyklu in range(120, 135):
-            del punkty["left_ankle"]
-        if w_cyklu in range(200, 215):
-            x, y, _ = punkty["right_wrist"]
-            punkty["right_wrist"] = (x, y, 0.3)
-        if w_cyklu in range(240, 250):
-            _, y, vis = punkty["left_wrist"]
-            punkty["left_wrist"] = (1.3, y, vis)
-        return punkty
-
-    @staticmethod
-    def _kat_lokcia(katy, strona):
-        """Kąt łokcia dla strony; bez łokcia – kąt środkowy."""
-        dane = katy.get("elbow")
-        if dane is None:
-            return KAT_SRODKOWY
-        return dane["L" if strona == "left" else "R"]
+        return przelicz_czesc_lekka(wyniki, ustawienia)
 
 
 # Część lekka: funkcje wspólne
@@ -190,17 +189,25 @@ def si_tymczasowe(katy):
     return si
 
 
-def przelicz_si_i_zdarzenia(wyniki, ustawienia):
-    """Średnia SI z wybranych stawów i zdarzenia dla całego filmu. Wspólne dla atrapy i CSV."""
+def przelicz_czesc_lekka(wyniki, ustawienia):
+    """Średnia SI, zdarzenia i ocena ćwiczenia dla całego filmu. Wspólne dla MediaPipe i CSV.
+
+    Zapisuje si["total"] w przekazanych wynikach (żeby odtwarzanie czytało aktualną wartość),
+    a zwraca osobne lekkie kopie dla wykresu. Ocena bierze ćwiczenie z ustawienia "exercise".
+    Zwraca (wyniki, zdarzenia, ocena).
+    """
     stawy = analizowane_stawy(ustawienia)
     warning, alarm = progi(ustawienia)
     przeliczone = []
     for wynik in wyniki:
+        if wynik["si"] is not None:
+            wynik["si"]["total"] = srednia_si(wynik["si"], stawy)
         si = dict(wynik["si"] or {})
         si["total"] = srednia_si(wynik["si"], stawy)
         przeliczone.append({"frame_idx": wynik["frame_idx"], "timestamp": wynik["timestamp"], "si": si})
     zdarzenia = wykryj_zdarzenia(przeliczone, stawy, warning, alarm)
-    return przeliczone, zdarzenia
+    ocena = ocen_cwiczenie(wyniki, ustawienia.get("exercise", DOMYSLNE_CWICZENIE))
+    return przeliczone, zdarzenia, ocena
 
 
 def wykryj_zdarzenia(wyniki, stawy, warning, alarm):
@@ -244,16 +251,14 @@ def _dodaj_jesli_dlugie(zdarzenia, staw, zdarzenie, koniec, alarm):
     )
 
 
-def wybierz_potok(sciezka_filmu, sciezka_csv=None):
-    """Wybiera potok: CSV obok filmu (lub podany) → PotokCsv, brak → PotokAtrapa."""
-    if sciezka_csv is None:
-        kandydat = Path(sciezka_filmu).with_suffix(".csv")
-        if not kandydat.is_file():
-            return PotokAtrapa()
-        sciezka_csv = kandydat
-    nazwa = Path(sciezka_csv).name
+def wybierz_potok(sciezka_filmu):
+    """Wybiera potok: CSV o tej samej nazwie obok filmu → PotokCsv, brak → PotokAnaliza (MediaPipe)."""
+    kandydat = Path(sciezka_filmu).with_suffix(".csv")
+    if not kandydat.is_file():
+        return PotokAnaliza()
+    nazwa = kandydat.name
     try:
-        dane = wczytaj_csv_landmarks(sciezka_csv)
+        dane = wczytaj_csv_landmarks(kandydat)
     except BladCsv as blad:
         raise BladCsv(f"nie wczytano {nazwa}: {blad}") from blad
     return PotokCsv(dane, nazwa)

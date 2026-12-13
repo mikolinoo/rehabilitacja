@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 from GUI.analiza_worker import AnalizaWorker
 from GUI.gui_data_format import bezpieczny_odczyt
 from GUI.kolory import PROG_ALARMU_DOMYSLNY, PROG_OSTRZEZENIA_DOMYSLNY
+from GUI.panel_oceny import PanelOceny
 from GUI.seek_bar import SeekBar
 from GUI.settings_panel import SettingsPanel
 from GUI.side_panel import SidePanel
@@ -25,12 +27,16 @@ from GUI.szkielet import kolory_stawow, rysuj_szkielet
 from GUI.timeline_widget import TimelineWidget
 from GUI.video_widget import VideoWidget
 
-# Ile wyników trzymamy w pamięci (wykres i zapis przebiegu). To 60 minut przy 30 klatkach/s.
-# Zmiana tej jednej liczby wystarczy, żeby zmienić długość zapamiętanego przebiegu.
+# Ile wyników trzymamy w pamięci, gdy nie znamy długości filmu (np. kamera). Dla filmu limit to jego liczba klatek.
 MAX_PUNKTOW = 30 * 60 * 60
 
 # Domyślny folder okna wyboru pliku: <projekt>/data
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
+def _lekki(wynik):
+    """Wpis bufora do wykresu: czas i symetria ogólna. Kąty i punkty wykres nie potrzebuje."""
+    return {"timestamp": bezpieczny_odczyt(wynik, "timestamp"), "si": {"total": bezpieczny_odczyt(wynik, "si", "total")}}
 
 
 def czas_na_klatke(czas_s, fps, liczba_klatek):
@@ -51,12 +57,10 @@ class MainWindow(QMainWindow):
 
     # Sygnały z GUI do workera. Okno wysyła sygnał, a worker odbiera go w swoim wątku.
     sygnal_otworz = Signal(str)  # ścieżka do pliku wideo
-    sygnal_start = Signal()  # odtwarzanie (wznowienie)
-    sygnal_stop = Signal()  # pauza
+    sygnal_odtwarzanie = Signal(bool)  # True: odtwarzanie (wznowienie), False: pauza
     sygnal_reset = Signal()  # od nowa, na pierwszą klatkę
     sygnal_przewin = Signal(int)  # numer klatki, do której przewijamy
-    sygnal_ustawienia = Signal(dict)  # progi, typ ćwiczenia i stawy (format z format_danych_gui.md)
-    sygnal_wczytaj_csv = Signal(str)  # ścieżka do CSV z punktami dla otwartego filmu
+    sygnal_ustawienia = Signal(dict)  # progi, ćwiczenie i stawy (format z format_danych_gui.md)
     sygnal_anuluj = Signal()  # przerwanie analizy całego filmu
 
     def __init__(self):
@@ -65,11 +69,11 @@ class MainWindow(QMainWindow):
         self.resize(1100, 700)
 
         self._wyniki = {}  # {numer klatki: wynik}; najstarszy wpis jest pierwszy
+        self._limit_wynikow = MAX_PUNKTOW  # ustawiany na liczbę klatek, gdy worker potwierdzi film
         self._zdarzenia = {}  # {(staw, start): zdarzenie}
         self._wyniki_zmienione = False  # czy wykres trzeba przerysować przy najbliższym odświeżeniu
         self._biezaca_klatka = 0  # numer klatki, którą właśnie pokazujemy
         self._ostatni_czas = 0.0
-        self._na_koncu = False  # True, gdy odtwarzanie dobiegło końca
         self._ostatnia = None  # ostatnia klatka i jej wynik, do przerysowania
         self._pokaz_szkielet = True  # stan przełącznika „Pokaż szkielet”
         self._progi = (PROG_OSTRZEZENIA_DOMYSLNY, PROG_ALARMU_DOMYSLNY)  # (uwaga, alarm) do kolorów kółek
@@ -78,8 +82,7 @@ class MainWindow(QMainWindow):
         self._zajete = False  # trwa otwieranie albo analiza (blokady: _odswiez_blokady)
 
         # Informacje o otwartym pliku. Ustawiamy je, gdy worker potwierdzi otwarcie.
-        self._sciezka_filmu = None  # pełna ścieżka, potrzebna do ustawienia folderu w oknie „Wczytaj CSV”
-        self._info_danych = None  # skąd są dane (CSV czy atrapa), z sygnału dane_zrodla
+        self._info_danych = None  # skąd są dane (CSV czy MediaPipe), z sygnału dane_zrodla
         self._nazwa_pliku = None
         self._fps = None
         self._dlugosc = None  # w sekundach; None, gdy nieznana albo brak pliku
@@ -102,13 +105,6 @@ class MainWindow(QMainWindow):
         akcja_otworz = QAction("Otwórz plik", self)
         akcja_otworz.triggered.connect(self._otworz_plik)
         pasek.addAction(akcja_otworz)
-
-        # CSV z punktami dla otwartego filmu. Dopóki nie ma filmu, nie ma do czego go dopasować.
-        self._akcja_csv = QAction("Wczytaj CSV…", self)
-        self._akcja_csv.triggered.connect(self._wczytaj_csv)
-        self._akcja_csv.setEnabled(False)
-        self._akcja_csv.setToolTip("Najpierw otwórz plik wideo")
-        pasek.addAction(self._akcja_csv)
 
         pasek.addAction(QAction("Kamera", self))  # jeszcze bez działania
 
@@ -160,7 +156,12 @@ class MainWindow(QMainWindow):
         # Pionowy splitter: [kąty i ostrzeżenia | ustawienia]
         boczny = QSplitter(Qt.Orientation.Vertical)
         boczny.setChildrenCollapsible(False)  # ostrzeżenia i ustawienia nie mogą zniknąć
-        boczny.addWidget(self._utworz_panel_katow())
+        # Górna część to zakładki: kąty i ostrzeżenia, ocena ćwiczenia
+        zakladki = QTabWidget()
+        zakladki.addTab(self._utworz_panel_katow(), "Kąty i ostrzeżenia")
+        self._panel_oceny = PanelOceny()
+        zakladki.addTab(self._panel_oceny, "Ocena ćwiczenia")
+        boczny.addWidget(zakladki)
         boczny.addWidget(self._utworz_panel_ustawien())
         # Ustawienia startują w najmniejszym rozmiarze, w jakim się jeszcze mieszczą (minimum panelu).
         # Dzięki temu lista ostrzeżeń ma najwięcej miejsca. Przy zmianie rozmiaru okna rośnie góra.
@@ -237,7 +238,7 @@ class MainWindow(QMainWindow):
             else:
                 tekst += ", tylko punkty szkieletu"  # bez kątów kółka stawów są szare
         else:
-            tekst = "Dane: atrapa"
+            tekst = "Dane: MediaPipe, kąty i SI tymczasowe"
         ostrzezenie = bezpieczny_odczyt(info, "ostrzezenie")
         if ostrzezenie:
             tekst += f" – uwaga: {ostrzezenie}"
@@ -253,22 +254,22 @@ class MainWindow(QMainWindow):
 
         # GUI -> worker. Połączenia między wątkami działają kolejkowo, więc są bezpieczne.
         self.sygnal_otworz.connect(self._worker.open_source)
-        self.sygnal_start.connect(self._worker.start)
-        self.sygnal_stop.connect(self._worker.stop)
+        self.sygnal_odtwarzanie.connect(self._worker.odtwarzaj)
         self.sygnal_reset.connect(self._worker.reset)
         self.sygnal_przewin.connect(self._worker.seek)
         self.sygnal_ustawienia.connect(self._worker.set_settings)
-        self.sygnal_wczytaj_csv.connect(self._worker.wczytaj_csv)
         self.sygnal_anuluj.connect(self._worker.anuluj)
 
         # worker -> GUI
         self._worker.source_opened.connect(self._na_zrodlo)
         self._worker.dane_zrodla.connect(self._na_dane_zrodla)
         self._worker.frame_processed.connect(self._na_klatke)
+        self._worker.brak_wynikow.connect(self._na_brak_wynikow)
         self._worker.analiza_start.connect(self._na_analiza_start)
         self._worker.postep.connect(self._na_postep)
         self._worker.analiza_zakonczona.connect(self._na_analiza_zakonczona)
         self._worker.event_detected.connect(self._na_zdarzenie)
+        self._worker.ocena_cwiczenia.connect(self._na_ocene)
         self._worker.wyniki_calego_filmu.connect(self._na_caly_film)
         self._worker.error.connect(self._na_blad)
         self._worker.finished.connect(self._na_koniec)
@@ -293,39 +294,24 @@ class MainWindow(QMainWindow):
         self.sygnal_otworz.emit(sciezka)
         self.statusBar().showMessage(f"Otwieranie: {Path(sciezka).name}")
 
-    def _wczytaj_csv(self):
-        # Folder okna ustawiamy na folder filmu, bo CSV zwykle leży obok niego
-        folder = str(Path(self._sciezka_filmu).parent) if self._sciezka_filmu else ""
-        sciezka, _ = QFileDialog.getOpenFileName(
-            self, "Wybierz plik CSV z punktami", folder, "Pliki CSV (*.csv);;Wszystkie pliki (*)"
-        )
-        if not sciezka:  # użytkownik kliknął Anuluj
-            return
-        self.sygnal_wczytaj_csv.emit(sciezka)
-
     def _przelacz_start_stop(self, wlaczony):
         self._akcja_start.setText("Stop" if wlaczony else "Start")  # napis zgodny ze stanem
         if wlaczony:
             if self._na_ostatniej_klatce():  # na końcu filmu Start zaczyna od początku
                 self._reset_workera()
-            self.sygnal_start.emit()
             self.statusBar().showMessage("Odtwarzanie")
         else:
-            self.sygnal_stop.emit()
             self.statusBar().showMessage("Pauza")
+        self.sygnal_odtwarzanie.emit(wlaczony)
 
     def _na_ostatniej_klatce(self):
-        """True, gdy odtwarzanie dobiegło końca albo stoimy na ostatniej klatce."""
-        if self._na_koncu:
-            return True
+        """True, gdy stoimy na ostatniej klatce (także po dobiegnięciu końca filmu)."""
         return self._liczba_klatek is not None and self._biezaca_klatka >= self._liczba_klatek - 1
 
     def _przewin_do_klatki(self, numer):
         # W trakcie analizy wyniki są nieaktualne, więc przewijanie (suwak, wykres, lista) jest wyłączone
         if self._zajete:
             return
-        # Ręczne przewinięcie kasuje znacznik „koniec”, więc Start gra od wybranego miejsca
-        self._na_koncu = False
         self.sygnal_przewin.emit(numer)
 
     def _na_klik_ostrzezenie(self, zdarzenie):
@@ -349,7 +335,6 @@ class MainWindow(QMainWindow):
 
     def _reset_workera(self):
         self._wyczysc_wyniki()
-        self._na_koncu = False
         self.sygnal_reset.emit()
 
     def _wyczysc_wyniki(self):
@@ -362,6 +347,7 @@ class MainWindow(QMainWindow):
         self._suwak.ustaw_klatke(0)
         self._wyczysc_zdarzenia()
         self._panel.wyczysc()
+        self._panel_oceny.wyczysc()
         self._aktualizuj_etykiete()
 
     def _wyczysc_zdarzenia(self):
@@ -373,17 +359,17 @@ class MainWindow(QMainWindow):
     # Sloty GUI: uruchamiane w wątku okna, gdy worker wyśle sygnał-----------
     def _na_zrodlo(self, info):
         # Worker potwierdził otwarcie pliku. Zapamiętujemy dane i ustawiamy oś X na długość filmu.
-        self._sciezka_filmu = info["path"]
         self._nazwa_pliku = Path(info["path"]).name
         self._fps = info["fps"]
         self._dlugosc = info["duration"]
         self._liczba_klatek = info["frame_count"]
+        # Cały film ma się zmieścić w buforze, inaczej wykres straci początek przy długich filmach
+        self._limit_wynikow = max(MAX_PUNKTOW, self._liczba_klatek)
         self._timeline.ustaw_zakres_czasu(self._dlugosc)
         self._suwak.ustaw_zakres(self._liczba_klatek, self._fps)
         self._film_gotowy = True
-        self._odswiez_blokady()  # Start i Wczytaj CSV wracają, o ile analiza już nie trwa
+        self._odswiez_blokady()  # Start wraca, o ile analiza już nie trwa
         self._akcja_start.setToolTip("")
-        self._akcja_csv.setToolTip("")
         self._aktualizuj_etykiete()
 
     def _na_dane_zrodla(self, info):
@@ -402,7 +388,7 @@ class MainWindow(QMainWindow):
         self._pokaz_klatke()
         numer = bezpieczny_odczyt(wynik, "frame_idx")
         if numer is not None:
-            self._zapisz_wynik(numer, wynik)
+            self._zapisz_wynik(numer, _lekki(wynik))
             self._biezaca_klatka = numer
         czas = bezpieczny_odczyt(wynik, "timestamp")
         if czas is not None:
@@ -431,13 +417,13 @@ class MainWindow(QMainWindow):
         for wynik in wyniki:
             numer = bezpieczny_odczyt(wynik, "frame_idx")
             if numer is not None:
-                self._zapisz_wynik(numer, wynik)
+                self._zapisz_wynik(numer, _lekki(wynik))
         self._wyniki_zmienione = True
 
     def _zapisz_wynik(self, numer, wynik):
         self._wyniki[numer] = wynik  # nadpisuje wpis, jeśli ta klatka już była
         self._wyniki_zmienione = True
-        if len(self._wyniki) > MAX_PUNKTOW:
+        if len(self._wyniki) > self._limit_wynikow:
             # Usuwamy najstarszy wpis (pierwszy w kolejności dodawania), żeby pamięć nie rosła bez końca
             del self._wyniki[next(iter(self._wyniki))]
 
@@ -463,6 +449,13 @@ class MainWindow(QMainWindow):
         # Średnią SI i zdarzenia przelicza worker i sam wysyła nowy wynik, więc bufor tu nie jest czyszczony
         self._panel.ustaw_stawy(stawy)
         self.sygnal_ustawienia.emit(ustawienia)
+
+    def _na_ocene(self, ocena):
+        # Ocena przychodzi z workera po każdym przeliczeniu części lekkiej (też po zmianie ćwiczenia)
+        self._panel_oceny.pokaz(ocena)
+
+    def _na_brak_wynikow(self):
+        self.statusBar().showMessage("Brak wyników dla tej klatki – Reset uruchomi analizę od nowa")
 
     def _na_zdarzenie(self, zdarzenie):
         staw = bezpieczny_odczyt(zdarzenie, "joint")
@@ -491,7 +484,6 @@ class MainWindow(QMainWindow):
         """Jedno miejsce, które włącza i wyłącza kontrolki: zależą od tego, czy film gotowy i czy trwa analiza."""
         gotowe = self._film_gotowy and not self._zajete
         self._akcja_start.setEnabled(gotowe)
-        self._akcja_csv.setEnabled(gotowe)
         self._suwak.setEnabled(gotowe)
         self._akcja_reset.setEnabled(not self._zajete)
         self._akcja_eksport.setEnabled(not self._zajete)
@@ -532,7 +524,6 @@ class MainWindow(QMainWindow):
 
     def _na_koniec(self):
         # Film dobiegł końca: zostajemy na ostatniej klatce, a przycisk wraca do „Start”
-        self._na_koncu = True
         self._akcja_start.setChecked(False)
         self.statusBar().showMessage("Koniec nagrania – Start odtworzy od początku")
 
