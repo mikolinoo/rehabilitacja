@@ -1,12 +1,7 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QWidget
 
-
-def formatuj_czas(sekundy):
-    """Zamienia sekundy na tekst mm:ss.s, np. 65.25 -> '01:05.2'."""
-    dziesiate = round(sekundy * 10)  # liczymy w dziesiątych sekundy, żeby nie wyszło „60.0”
-    minuty, reszta = divmod(dziesiate, 600)
-    return f"{minuty:02d}:{reszta / 10:04.1f}"
+from GUI.gui_data_format import formatuj_czas
 
 
 class SeekBar(QWidget):

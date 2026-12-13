@@ -13,19 +13,13 @@ from PySide6.QtWidgets import (
 
 from GUI.gui_data_format import DEFAULT_JOINTS
 from GUI.kolory import PROG_ALARMU_DOMYSLNY, PROG_OSTRZEZENIA_DOMYSLNY
+from GUI.ocena_cwiczenia import DOMYSLNE_CWICZENIE, lista_cwiczen
 from GUI.side_panel import NAZWY_STAWOW
 
 KROK_PROGU = 0.5  # krok strzałek i minimalny odstęp między progami [%]
 
-# (opis widoczny dla użytkownika, wartość wysyłana do workera)
-TYPY_CWICZEN = [
-    ("Obie strony jednocześnie", "simultaneous"),
-    ("Naprzemiennie", "alternating"),
-]
-
-
 class SettingsPanel(QWidget):
-    """Panel ustawień: progi SI, typ ćwiczenia, stawy. Wysyła wybory sygnałem."""
+    """Panel ustawień: ćwiczenie, progi SI, stawy. Wysyła wybory sygnałem."""
 
     # Wysyłany po każdej zmianie. Słownik ma format z docs/format_danych_gui.md.
     ustawienia_zmienione = Signal(dict)
@@ -39,20 +33,23 @@ class SettingsPanel(QWidget):
         self._uwaga.valueChanged.connect(self._zmieniono_uwage)
         self._alarm.valueChanged.connect(self._zmieniono_alarm)
 
+        # Sekcja: ćwiczenie do oceny. Tekst to pełny opis; pole nie rozszerza panelu, bo ma krótką minimalną szerokość
+        grupa_cwiczenie = QGroupBox("Ćwiczenie")
+        self._cwiczenie = QComboBox()
+        self._cwiczenie.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cwiczenie.setMinimumContentsLength(12)
+        for klucz, opis in lista_cwiczen():
+            self._cwiczenie.addItem(opis, klucz)
+        self._cwiczenie.setCurrentIndex(self._cwiczenie.findData(DOMYSLNE_CWICZENIE))
+        self._cwiczenie.currentIndexChanged.connect(self._emituj)
+        uklad_cwiczenie = QVBoxLayout(grupa_cwiczenie)
+        uklad_cwiczenie.addWidget(self._cwiczenie)
+
         # Sekcja: progi
         grupa_progi = QGroupBox("Progi SI")
         formularz = QFormLayout(grupa_progi)
         formularz.addRow("Uwaga od:", self._uwaga)
         formularz.addRow("Alarm od:", self._alarm)
-
-        # Sekcja: typ ćwiczenia. Użytkownik widzi opis po polsku, a worker dostaje wartość z TYPY_CWICZEN.
-        grupa_typ = QGroupBox("Typ ćwiczenia")
-        uklad_typ = QVBoxLayout(grupa_typ)
-        self._typ = QComboBox()
-        for opis, wartosc in TYPY_CWICZEN:
-            self._typ.addItem(opis, wartosc)  # opis to tekst, wartosc to dane ukryte pod tekstem
-        self._typ.currentIndexChanged.connect(self._emituj)
-        uklad_typ.addWidget(self._typ)
 
         # Sekcja: stawy. Jeden pole wyboru na każdy staw z listy domyślnej.
         grupa_stawy = QGroupBox("Analizowane stawy")
@@ -68,11 +65,11 @@ class SettingsPanel(QWidget):
         przycisk = QPushButton("Przywróć domyślne")
         przycisk.clicked.connect(self._przywroc_domyslne)
 
-        # Trzy sekcje obok siebie, żeby panel był niski
+        # Sekcje obok siebie, żeby panel był niski
         kolumny = QHBoxLayout()
-        kolumny.addWidget(grupa_stawy)
-        kolumny.addWidget(grupa_typ)
+        kolumny.addWidget(grupa_cwiczenie)
         kolumny.addWidget(grupa_progi)
+        kolumny.addWidget(grupa_stawy)
 
         uklad = QVBoxLayout(self)
         uklad.addLayout(kolumny)
@@ -87,8 +84,8 @@ class SettingsPanel(QWidget):
         """Zwraca aktualne ustawienia w formacie, który rozumie worker."""
         return {
             "thresholds": {"warning": self._uwaga.value(), "alarm": self._alarm.value()},
-            "exercise_type": self._typ.currentData(),
             "joints": [staw for staw in DEFAULT_JOINTS if self._stawy[staw].isChecked()],
+            "exercise": self._cwiczenie.currentData(),
         }
 
     # ------------------------------------------------------------------
@@ -142,12 +139,12 @@ class SettingsPanel(QWidget):
     # Przywracanie domyślnych
     # ------------------------------------------------------------------
     def _przywroc_domyslne(self):
-        widzety = [self._uwaga, self._alarm, self._typ, *self._stawy.values()]
+        widzety = [self._uwaga, self._alarm, self._cwiczenie, *self._stawy.values()]
         for widzet in widzety:
             widzet.blockSignals(True)  # ustawiamy wszystko naraz, a wysyłamy raz na końcu
         self._uwaga.setValue(PROG_OSTRZEZENIA_DOMYSLNY)
         self._alarm.setValue(PROG_ALARMU_DOMYSLNY)
-        self._typ.setCurrentIndex(0)  # pierwsza pozycja to "simultaneous"
+        self._cwiczenie.setCurrentIndex(self._cwiczenie.findData(DOMYSLNE_CWICZENIE))
         for pole in self._stawy.values():
             pole.setChecked(True)
         for widzet in widzety:

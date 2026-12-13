@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QLabel, QSizePolicy
 class VideoWidget(QLabel):
     """Panel wideo, który pokazuje pojedynczą klatkę.
 
-    Widżet nie wie, skąd pochodzą klatki (plik, kamera, atrapa). Dostaje tylko
+    Widżet nie wie, skąd pochodzą klatki (plik, kamera). Dostaje tylko
     tablicę numpy w formacie BGR, czyli w kolejności kolorów, której używa OpenCV.
     """
 

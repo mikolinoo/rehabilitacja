@@ -1,9 +1,9 @@
-"""Adapter: plik CSV z punktami szkieletu → wynik klatki w formacie GUI.
+"""Adapter: plik CSV z punktami szkieletu → surowe dane klatek.
 
-Obsługuje dwie wersje zapisu:
-- v1: tylko punkty (frame, time_s, {punkt}_x, {punkt}_y),
-- v2: punkty i kąty z kolumn {staw}_kat_smooth (left_ → L, right_ → R).
-Wersję rozpoznajemy po kolumnach *_kat_smooth. SI adapter nie liczy (liczy potok).
+Surowe dane mają ten sam kształt co wynik MediaPipe (kąty i punkty). Zamianę na format GUI robi potok.
+
+Format: punkty (frame, time_s, {punkt}_x, {punkt}_y) i kąty z kolumn {staw}_kat_smooth.
+Plik bez kolumn kątów jest błędem.
 Opis kolumn i formatu: docs/format_danych_gui.md.
 """
 
@@ -26,7 +26,7 @@ NAZWY_PUNKTOW = (
 )
 KOLUMNY_WYMAGANE = ("frame", "time_s") + tuple(f"{nazwa}_{os}" for nazwa in NAZWY_PUNKTOW for os in ("x", "y"))
 
-# Stawy z kątów (CSV v2). Nazwy jak w DEFAULT_JOINTS w GUI/gui_data_format.py.
+# Stawy z kątów. Nazwy jak w DEFAULT_JOINTS w GUI/gui_data_format.py.
 STAWY_KATOW = ("elbow", "shoulder", "hip", "knee")
 KOLUMNY_KATOW = tuple(f"{strona}_{staw}_kat_smooth" for staw in STAWY_KATOW for strona in ("left", "right"))
 
@@ -45,8 +45,7 @@ def wczytaj_csv_landmarks(sciezka):
     with plik:
         czytnik = csv.DictReader(plik)  # każdy wiersz to słownik: nazwa kolumny → tekst komórki
         naglowki = czytnik.fieldnames or []
-        ma_katy = any(kolumna.endswith("_kat_smooth") for kolumna in naglowki)  # v2
-        wymagane = KOLUMNY_WYMAGANE + (KOLUMNY_KATOW if ma_katy else ())
+        wymagane = KOLUMNY_WYMAGANE + KOLUMNY_KATOW
         brak = [kolumna for kolumna in wymagane if kolumna not in naglowki]
         if brak:
             raise BladCsv(f"w pliku brakuje kolumn: {', '.join(brak)}")
@@ -60,7 +59,7 @@ def wczytaj_csv_landmarks(sciezka):
                 continue  # pusty wiersz (same przecinki albo pusta linia) nic nie wnosi
             if nadmiar or any(tekst is None for tekst in wiersz.values()):
                 raise BladCsv(f"wiersz {numer_wiersza} ma inną liczbę kolumn niż nagłówek")
-            wynik = _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy)
+            wynik = _wiersz_na_wynik(wiersz, numer_wiersza)
             numer = wynik["frame_idx"]
             if numer in wyniki:
                 raise BladCsv(f"wiersz {numer_wiersza}: numer klatki {numer} powtarza się")
@@ -70,8 +69,8 @@ def wczytaj_csv_landmarks(sciezka):
         raise BladCsv("plik nie zawiera żadnych wierszy z danymi")
     return wyniki
 
-def _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy):
-    """Zamienia jeden wiersz CSV na wynik klatki. SI zostaje None (liczy je potok)."""
+def _wiersz_na_wynik(wiersz, numer_wiersza):
+    """Zamienia jeden wiersz CSV na surowe dane klatki."""
     numer = int(_liczba(wiersz["frame"], "frame", numer_wiersza))
     czas = _liczba(wiersz["time_s"], "time_s", numer_wiersza)
 
@@ -96,39 +95,20 @@ def _wiersz_na_wynik(wiersz, numer_wiersza, ma_katy):
     return {
         "frame_idx": numer,
         "timestamp": czas,  # czas z zegara kamery, nie z numeru klatki (odstępy są nierówne)
-        "angles": _katy_z_wiersza(wiersz, numer_wiersza) if ma_katy else None,
-        "si": None,
+        "angles": _katy_z_wiersza(wiersz, numer_wiersza),
         "landmarks": landmarks or None,  # cały wiersz bez punktów = brak osoby w kadrze
     }
 
 def _katy_z_wiersza(wiersz, numer_wiersza):
-    """Kąty z wiersza CSV w formacie GUI (zamiana w katy_w_formacie_gui)."""
+    """Kąty z wiersza CSV: {"left_elbow": kąt albo None, ...}."""
     wartosci = {}
     for staw in STAWY_KATOW:
         for strona_csv in ("left", "right"):
             kolumna = f"{strona_csv}_{staw}_kat_smooth"
             tekst = _komorka(wiersz[kolumna])
             wartosci[f"{strona_csv}_{staw}"] = None if tekst is None else _liczba(tekst, kolumna, numer_wiersza)
-    return katy_w_formacie_gui(wartosci)
+    return wartosci
 
-
-def katy_w_formacie_gui(wartosci):
-    """Kąty w formacie GUI: {staw: {"L": ..., "R": ...}}.
-
-    wartosci: {"left_elbow": kąt albo None, ...}. Wspólne dla CSV i MediaPipe.
-    Kąt 0 albo brak to brak wyniku. Staw bez jednej ze stron jest w całości None,
-    żeby nie liczyć SI z połowy danych.
-    """
-    katy = {}
-    for staw in STAWY_KATOW:
-        strony = {}
-        for strona_csv, strona in (("left", "L"), ("right", "R")):
-            kat = wartosci.get(f"{strona_csv}_{staw}")
-            if kat is None or kat == 0:
-                break
-            strony[strona] = kat
-        katy[staw] = strony if len(strony) == 2 else None
-    return katy
 
 def _pusta(tekst):
     """True dla komórki pustej albo brakującej (None)."""
