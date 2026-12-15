@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 
 from GUI.kolory import (
+    KOLOR_HEX,
     PROG_ALARMU_DOMYSLNY,
     PROG_OSTRZEZENIA_DOMYSLNY,
     POZIOM_ALARM,
@@ -12,13 +13,6 @@ from GUI.kolory import (
 )
 from GUI.gui_data_format import DEFAULT_JOINTS
 from GUI.side_panel import NAZWY_STAWOW
-
-# Kolory krzywej SI i linii progów wg poziomu. Są jaskrawe, żeby były widoczne na białym tle.
-KOLOR_WYKRESU = {
-    POZIOM_OK: "#00c853",  # jaskrawy zielony: SI poniżej progu uwagi
-    POZIOM_UWAGA: "#ffc400",  # żółty: SI od uwagi do alarmu
-    POZIOM_ALARM: "#ff1744",  # mocny czerwony: SI od alarmu
-}
 
 # Przezroczystość (0–255) pasa zdarzenia: zwykły i wyróżniony (po kliknięciu na liście)
 PRZEZROCZYSTOSC_PASA = 60
@@ -87,20 +81,21 @@ class TimelineWidget(pg.PlotWidget):
         self.addItem(self._kursor)
 
         # Poziome linie progów: „Uwaga” i „Alarm”. Przesuwamy je metodą set_thresholds.
-        self._linia_uwagi = self._utworz_linie_progu("Uwaga", KOLOR_WYKRESU[POZIOM_UWAGA])
-        self._linia_alarmu = self._utworz_linie_progu("Alarm", KOLOR_WYKRESU[POZIOM_ALARM])
+        self._linia_uwagi = self._utworz_linie_progu("Uwaga", KOLOR_HEX[POZIOM_UWAGA])
+        self._linia_alarmu = self._utworz_linie_progu("Alarm", KOLOR_HEX[POZIOM_ALARM])
 
         # Osobna krzywa na każdy poziom; punkty spoza poziomu są NaN
         self._krzywe = {
-            POZIOM_OK: self.plot(pen=pg.mkPen(color=KOLOR_WYKRESU[POZIOM_OK], width=2)),
-            POZIOM_UWAGA: self.plot(pen=pg.mkPen(color=KOLOR_WYKRESU[POZIOM_UWAGA], width=2)),
-            POZIOM_ALARM: self.plot(pen=pg.mkPen(color=KOLOR_WYKRESU[POZIOM_ALARM], width=2)),
+            POZIOM_OK: self.plot(pen=pg.mkPen(color=KOLOR_HEX[POZIOM_OK], width=2)),
+            POZIOM_UWAGA: self.plot(pen=pg.mkPen(color=KOLOR_HEX[POZIOM_UWAGA], width=2)),
+            POZIOM_ALARM: self.plot(pen=pg.mkPen(color=KOLOR_HEX[POZIOM_ALARM], width=2)),
         }
         self._progi = (PROG_OSTRZEZENIA_DOMYSLNY, PROG_ALARMU_DOMYSLNY)  # (uwaga, alarm) w procentach
         self._ostatnie_dane = (np.array([]), np.array([]))  # pamiętamy, żeby przerysować po zmianie progów
 
         # Pasy zdarzeń: lista wpisów {"zdarzenie", "kolor", "pas", "podpis"}
         self._pasy = []
+        self._znaczniki = []  # kreski zmian sposobu liczenia na żywo
 
         # Kliknięcia na całej scenie (wykres i osie). Odfiltrowujemy je w _klikniecie.
         self.scene().sigMouseClicked.connect(self._klikniecie)
@@ -141,6 +136,30 @@ class TimelineWidget(pg.PlotWidget):
         else:
             self.setXRange(0, dlugosc_s, padding=0)
 
+    def ustaw_okno_czasu(self, koniec_s, dlugosc_okna_s):
+        """Oś X pokazuje ostatnie dlugosc_okna_s sekund, kończąc na koniec_s (podgląd na żywo)."""
+        self.setXRange(max(0.0, koniec_s - dlugosc_okna_s), max(koniec_s, dlugosc_okna_s), padding=0)
+
+    def dodaj_znacznik_zmiany(self, czas_s, opis):
+        """Pionowa przerywana kreska w chwili zmiany sposobu liczenia (np. wyboru stawów) na żywo."""
+        kolor = "#7b1fa2"
+        linia = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen(color=kolor, width=1.5, style=Qt.PenStyle.DashLine),
+            label=opis,
+            labelOpts={"position": 0.95, "color": kolor},
+        )
+        self.addItem(linia, ignoreBounds=True)  # kreska nie zmienia zakresu osi Y
+        linia.setPos(czas_s)
+        self._znaczniki.append(linia)
+
+    def wyczysc_znaczniki(self):
+        """Usuwa kreski zmian sposobu liczenia."""
+        for linia in self._znaczniki:
+            self.removeItem(linia)
+        self._znaczniki = []
+
     def ustaw_kursor(self, czas_s):
         """Przesuwa pionową linię kursora na podany czas w sekundach."""
         self._kursor.setPos(czas_s)
@@ -166,7 +185,7 @@ class TimelineWidget(pg.PlotWidget):
 
     def dodaj_zdarzenie(self, zdarzenie):
         """Pas od początku do końca zdarzenia z podpisem stawu."""
-        kolor = KOLOR_WYKRESU.get(zdarzenie.get("level"), KOLOR_WYKRESU[POZIOM_UWAGA])
+        kolor = KOLOR_HEX.get(zdarzenie.get("level"), KOLOR_HEX[POZIOM_UWAGA])
         pas = pg.LinearRegionItem(
             values=(zdarzenie["start"], zdarzenie["end"]),
             brush=_pedzel(kolor, PRZEZROCZYSTOSC_PASA),

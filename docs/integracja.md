@@ -31,7 +31,7 @@ Funkcja nie musi zapisywać CSV ani pokazywać okna z kamerą. Ma zwrócić wyni
 
 ### Zasady dla potoku (zadanie 10b)
 
-- `analizuj_klatke` dostaje kolejne klatki w kolejności, od klatki 0, **raz na klatkę**. Wołane jest tylko podczas analizy całego filmu. Potok może mieć stan (np. filtr EMA, licznik czasu MediaPipe).
+- `analizuj_klatke` dostaje kolejne klatki w kolejności, od klatki 0, **raz na klatkę**. Wołane podczas analizy całego filmu oraz w podglądzie na żywo (`_krok_zywy`). Potok może mieć stan (np. filtr EMA, licznik czasu MediaPipe).
 - `rozpocznij()` – wołane przed każdą nową analizą filmu. Zeruje stan potoku: filtr EMA, poprzednie klatki, licznik czasu MediaPipe.
 - `zakoncz()` – wołane, gdy potok przestaje być potrzebny: nowy plik, ręcznie wybrany CSV, zamknięcie okna. Zwalnia model.
 - Gdzie model MediaPipe:

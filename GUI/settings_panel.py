@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -62,6 +63,14 @@ class SettingsPanel(QWidget):
             self._stawy[staw] = pole
             uklad_stawy.addWidget(pole)
 
+        # Sekcja: numer kamery do podglądu. Nie jest ustawieniem analizy, więc nie wchodzi do pobierz_ustawienia
+        grupa_kamera = QGroupBox("Kamera")
+        self._numer_kamery = QSpinBox()
+        self._numer_kamery.setRange(0, 3)
+        self._numer_kamery.setToolTip("0 = kamera wbudowana; telefon przez Camo/iVCam/DroidCam często ma numer 1")
+        uklad_kamera = QVBoxLayout(grupa_kamera)
+        uklad_kamera.addWidget(self._numer_kamery)
+
         przycisk = QPushButton("Przywróć domyślne")
         przycisk.clicked.connect(self._przywroc_domyslne)
 
@@ -70,6 +79,7 @@ class SettingsPanel(QWidget):
         kolumny.addWidget(grupa_cwiczenie)
         kolumny.addWidget(grupa_progi)
         kolumny.addWidget(grupa_stawy)
+        kolumny.addWidget(grupa_kamera)
 
         uklad = QVBoxLayout(self)
         uklad.addLayout(kolumny)
@@ -87,6 +97,10 @@ class SettingsPanel(QWidget):
             "joints": [staw for staw in DEFAULT_JOINTS if self._stawy[staw].isChecked()],
             "exercise": self._cwiczenie.currentData(),
         }
+
+    def numer_kamery(self):
+        """Numer kamery do podglądu na żywo (0–3)."""
+        return self._numer_kamery.value()
 
     # ------------------------------------------------------------------
     # Progi: pilnowanie warning < alarm

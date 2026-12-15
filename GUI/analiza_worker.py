@@ -1,17 +1,21 @@
 """Worker: odtwarza film i analizuje go w tle. Działa w osobnym wątku (QThread)."""
 
 import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
 
 import cv2
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from GUI.adapter_csv import BladCsv
-from GUI.potok import PotokAnaliza, wybierz_potok
+from GUI.potok import PotokAnaliza, analizowane_stawy, srednia_si, wybierz_potok
 
 FPS_DOMYSLNY = 30  # gdy plik nie podaje fps albo nie ma pliku
 BUDZET_PORCJI_S = 0.02  # ile analiza pracuje naraz, zanim odda pętlę zdarzeń
 KROK_POSTEPU = 10  # co ile klatek wysyłamy postęp
+NAGRANIA_DIR = Path(__file__).resolve().parent.parent / "data" / "nagrania"  # folder nagrań z podglądu
 
 
 class AnalizaWorker(QObject):
@@ -29,6 +33,9 @@ class AnalizaWorker(QObject):
     finished = Signal()  # koniec pliku przy odtwarzaniu
     error = Signal(str)  # komunikat błędu
     dane_zrodla = Signal(dict)  # skąd dane (CSV czy MediaPipe) i ostrzeżenie
+    tryb_zywy = Signal(bool)  # podgląd na żywo włączony (True) albo wyłączony (False)
+    nagrywanie = Signal(bool)  # nagrywanie podglądu włączone (True) albo wyłączone (False)
+    nagranie_zapisane = Signal(str)  # ścieżka zamkniętego pliku nagrania
 
     def __init__(self):
         super().__init__()
@@ -53,6 +60,22 @@ class AnalizaWorker(QObject):
         self._timer_analizy = QTimer(self)  # analiza: porcja po porcji
         self._timer_analizy.setInterval(0)
         self._timer_analizy.timeout.connect(self._krok_analizy)
+
+        self._kamera = None  # VideoCapture podglądu na żywo; None poza trybem
+        self._kamera_plik = False  # True: udawana kamera z pliku (tempo = fps pliku)
+        self._zywy_aktywny = False
+        self._zywy_fps = FPS_DOMYSLNY
+        self._zywy_licznik = 0  # numer kolejnej klatki podglądu
+        self._zywy_start = 0.0  # perf_counter przy starcie kamery
+        self._zywy_ostatni_ms = -1
+        self._timer_zywy = QTimer(self)  # podgląd: co 1/fps dla pliku, bez przerwy dla kamery
+        self._timer_zywy.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer_zywy.timeout.connect(self._krok_zywy)
+        self._zywy_czasy = deque(maxlen=60)  # czasy ostatnich odczytów, do zmierzenia fps
+        self._zywy_rozmiar = None  # (szerokość, wysokość) ostatniej klatki podglądu
+        self._zapis = None  # cv2.VideoWriter nagrania; None, gdy nie nagrywamy
+        self._zapis_sciezka = None
+        self._ostatnie_nagranie = None  # ścieżka zamkniętego nagrania, czeka na wysłanie do GUI
 
     # Sloty: wywoływane przez GUI sygnałami
     @Slot(str)
@@ -123,12 +146,161 @@ class AnalizaWorker(QObject):
     def zamknij(self):
         """Zatrzymuje budziki i zwalnia pliki przed zamknięciem okna."""
         self._timer.stop()
+        self._zwolnij_zywy()
         self._zatrzymaj_analize()
         self._zwolnij_plik()
         self._zakonczy_potok()
 
+    # Podgląd na żywo: kamera albo plik (udawana kamera). Osobny odczyt, potok tylko na czas podglądu.
+    @Slot(object)
+    def start_zywy(self, zrodlo):
+        """Start podglądu. zrodlo: numer kamery (int) albo ścieżka pliku (wtedy tempo = fps pliku)."""
+        self._zatrzymaj_analize()
+        self._timer.stop()
+        self._zwolnij_plik()
+        self._zakonczy_potok()
+        self._potok = None
+        self._wyniki_surowe = None
+        self._zwolnij_zywy()
+        plik = isinstance(zrodlo, str)
+        if plik:
+            cap = cv2.VideoCapture(zrodlo)
+        else:
+            cap = cv2.VideoCapture(zrodlo, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(zrodlo)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        if not cap.isOpened():
+            cap.release()
+            self.tryb_zywy.emit(False)
+            opis = "pliku" if plik else f"kamery nr {zrodlo}"
+            self.error.emit(f"Nie udało się otworzyć {opis} (zajęta albo nieobecna)")
+            return
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if fps and fps > 0 else FPS_DOMYSLNY
+        potok = PotokAnaliza()
+        try:
+            potok.rozpocznij()
+        except Exception as blad:
+            cap.release()
+            self.tryb_zywy.emit(False)
+            self.error.emit(f"Nie udało się uruchomić analizy: {blad}")
+            return
+        self._potok = potok
+        self._kamera = cap
+        self._kamera_plik = plik
+        self._zywy_fps = fps
+        self._zywy_licznik = 0
+        self._zywy_start = time.perf_counter()
+        self._zywy_ostatni_ms = -1
+        self._zywy_czasy.clear()
+        self._zywy_aktywny = True
+        self._timer_zywy.setInterval(max(1, round(1000 / fps)) if plik else 0)
+        self._timer_zywy.start()
+        self.tryb_zywy.emit(True)
+
+    @Slot()
+    def stop_zywy(self):
+        """Zatrzymuje podgląd i zwalnia kamerę. Nagranie w toku zostaje najpierw zamknięte."""
+        self._zwolnij_zywy()
+        self.tryb_zywy.emit(False)
+        self._wyslij_nagranie()
+
+    def _zwolnij_zywy(self):
+        """Zatrzymuje odczyt, zwalnia kamerę i potok podglądu. Bez sygnałów do GUI."""
+        self._timer_zywy.stop()
+        self._zamknij_zapis()
+        if self._kamera is not None:
+            self._kamera.release()
+            self._kamera = None
+        if self._zywy_aktywny:
+            self._zywy_aktywny = False
+            self._zakonczy_potok()
+            self._potok = None
+
+    def _krok_zywy(self):
+        """Jedna klatka podglądu: odczyt, analiza, wysyłka do GUI."""
+        try:
+            ok, ramka = self._kamera.read()
+            if not ok:
+                self._zwolnij_zywy()
+                self.tryb_zywy.emit(False)
+                self._wyslij_nagranie()
+                if not self._kamera_plik:
+                    self.error.emit("Kamera przestała dawać obraz")
+                return
+            odczyt = time.perf_counter()
+            self._zywy_czasy.append(odczyt)
+            h, w = ramka.shape[:2]
+            self._zywy_rozmiar = (w, h)
+            if self._zapis is not None:
+                self._zapis.write(ramka)  # nagranie: oryginalna klatka, bez szkieletu i lustra
+            if self._kamera_plik:
+                czas_s = self._zywy_licznik / self._zywy_fps
+            else:
+                czas_s = odczyt - self._zywy_start
+            # Czas w ms musi rosnąć (MediaPipe w trybie VIDEO). +0,0005 s, żeby zaokrąglenie float nie zabrało 1 ms
+            ms = max(self._zywy_ostatni_ms + 1, int(czas_s * 1000))
+            self._zywy_ostatni_ms = ms
+            wynik = self._potok.analizuj_klatke(ramka, self._zywy_licznik, ms / 1000 + 0.0005)
+            if wynik["si"] is not None:
+                # Średnia tylko z wybranych stawów, tak jak w przeglądzie pliku
+                wynik["si"]["total"] = srednia_si(wynik["si"], analizowane_stawy(self._ustawienia))
+            self._zywy_licznik += 1
+            self.frame_processed.emit(ramka, wynik)
+        except Exception as blad:
+            self._zwolnij_zywy()
+            self.tryb_zywy.emit(False)
+            self._wyslij_nagranie()
+            self.error.emit(f"Podgląd: {blad}")
+
+    # Nagrywanie podglądu: zapis w tempie zmierzonego fps podglądu
+    @Slot()
+    def start_nagrywania(self):
+        if not self._zywy_aktywny or self._zapis is not None or self._zywy_rozmiar is None:
+            return
+        NAGRANIA_DIR.mkdir(parents=True, exist_ok=True)
+        sciezka = NAGRANIA_DIR / f"{datetime.now():%Y-%m-%d_%H%M%S}.mp4"
+        w, h = self._zywy_rozmiar
+        zapis = cv2.VideoWriter(str(sciezka), cv2.VideoWriter_fourcc(*"mp4v"), self._zmierz_fps(), (w, h))
+        if not zapis.isOpened():
+            self.nagrywanie.emit(False)
+            self.error.emit("Nie udało się utworzyć pliku nagrania")
+            return
+        self._zapis = zapis
+        self._zapis_sciezka = sciezka
+        self.nagrywanie.emit(True)
+
+    @Slot()
+    def stop_nagrywania(self):
+        self._zamknij_zapis()
+        self.nagrywanie.emit(False)
+        self._wyslij_nagranie()
+
+    def _zmierz_fps(self):
+        """Fps z ostatnich odczytów podglądu; bez danych – domyślny."""
+        czasy = self._zywy_czasy
+        if len(czasy) < 2 or czasy[-1] <= czasy[0]:
+            return FPS_DOMYSLNY
+        return (len(czasy) - 1) / (czasy[-1] - czasy[0])
+
+    def _zamknij_zapis(self):
+        """Zamyka plik nagrania (jeśli trwa) i zapamiętuje jego ścieżkę. Bez sygnałów."""
+        if self._zapis is None:
+            return
+        self._zapis.release()
+        self._ostatnie_nagranie = str(self._zapis_sciezka)
+        self._zapis = None
+
+    def _wyslij_nagranie(self):
+        if self._ostatnie_nagranie is not None:
+            self.nagranie_zapisane.emit(self._ostatnie_nagranie)
+            self._ostatnie_nagranie = None
+
     # Otwieranie pliku
     def _otworz(self, sciezka):
+        self._zwolnij_zywy()
         self._zatrzymaj_analize()
         self._timer.stop()
         self._zwolnij_plik()

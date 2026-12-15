@@ -1,12 +1,15 @@
+import time
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QMetaObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -30,6 +33,9 @@ from GUI.video_widget import VideoWidget
 # Ile wyników trzymamy w pamięci, gdy nie znamy długości filmu (np. kamera). Dla filmu limit to jego liczba klatek.
 MAX_PUNKTOW = 30 * 60 * 60
 
+# Ile sekund wykresu widać na żywo; starsze wyniki są usuwane z bufora
+OKNO_ZYWE_S = 60.0
+
 # Domyślny folder okna wyboru pliku: <projekt>/data
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -37,6 +43,13 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 def _lekki(wynik):
     """Wpis bufora do wykresu: czas i symetria ogólna. Kąty i punkty wykres nie potrzebuje."""
     return {"timestamp": bezpieczny_odczyt(wynik, "timestamp"), "si": {"total": bezpieczny_odczyt(wynik, "si", "total")}}
+
+
+def _lustrzane_punkty(landmarks):
+    """Odbicie lustrzane punktów (x → 1 − x). Brak punktów zostaje bez zmian."""
+    if not landmarks:
+        return landmarks
+    return {nazwa: None if punkt is None else (1.0 - punkt[0], punkt[1], punkt[2]) for nazwa, punkt in landmarks.items()}
 
 
 def czas_na_klatke(czas_s, fps, liczba_klatek):
@@ -62,6 +75,10 @@ class MainWindow(QMainWindow):
     sygnal_przewin = Signal(int)  # numer klatki, do której przewijamy
     sygnal_ustawienia = Signal(dict)  # progi, ćwiczenie i stawy (format z format_danych_gui.md)
     sygnal_anuluj = Signal()  # przerwanie analizy całego filmu
+    sygnal_zywy_start = Signal(object)  # numer kamery (int) albo ścieżka pliku (udawana kamera)
+    sygnal_zywy_stop = Signal()  # zatrzymanie podglądu na żywo
+    sygnal_nagrywanie_start = Signal()  # nagrywanie podglądu (tylko w trakcie podglądu)
+    sygnal_nagrywanie_stop = Signal()
 
     def __init__(self):
         super().__init__()  # konstruktor QMainWindow; bez tego okno się nie zbuduje
@@ -80,6 +97,10 @@ class MainWindow(QMainWindow):
         self._analizowane = []  # stawy wybrane w ustawieniach, ustawiane w _na_ustawienia
         self._film_gotowy = False  # worker potwierdził otwarcie pliku
         self._zajete = False  # trwa otwieranie albo analiza (blokady: _odswiez_blokady)
+        self._zywy = False  # trwa podgląd na żywo (kamera albo plik udawany)
+        self._zywy_czeka = False  # przyszła nowa klatka podglądu, do narysowania przez timer
+        self._nagrywa = False  # trwa nagrywanie podglądu
+        self._t_nagrania = 0.0  # perf_counter przy starcie nagrywania (do licznika w pasku stanu)
 
         # Informacje o otwartym pliku. Ustawiamy je, gdy worker potwierdzi otwarcie.
         self._info_danych = None  # skąd są dane (CSV czy MediaPipe), z sygnału dane_zrodla
@@ -102,11 +123,16 @@ class MainWindow(QMainWindow):
         pasek = QToolBar("Narzędzia")
         self.addToolBar(pasek)
 
-        akcja_otworz = QAction("Otwórz plik", self)
-        akcja_otworz.triggered.connect(self._otworz_plik)
-        pasek.addAction(akcja_otworz)
+        self._akcja_otworz = QAction("Otwórz plik", self)
+        self._akcja_otworz.triggered.connect(self._otworz_plik)
+        pasek.addAction(self._akcja_otworz)
 
-        pasek.addAction(QAction("Kamera", self))  # jeszcze bez działania
+        # Przełącznik podglądu na żywo. Shift + klik otwiera plik wideo zamiast kamery (udawana kamera)
+        self._akcja_kamera = QAction("Kamera", self)
+        self._akcja_kamera.setCheckable(True)
+        self._akcja_kamera.setToolTip("Podgląd z kamery (Shift + klik: plik wideo zamiast kamery)")
+        self._akcja_kamera.triggered.connect(self._klik_kamera)
+        pasek.addAction(self._akcja_kamera)
 
         # Przycisk przełącznik: wciśnięty = gra, zwolniony = pauza
         self._akcja_start = QAction("Start", self)
@@ -128,8 +154,20 @@ class MainWindow(QMainWindow):
         self._akcja_szkielet.toggled.connect(self._przelacz_szkielet)
         pasek.addAction(self._akcja_szkielet)
 
-        self._akcja_eksport = QAction("Eksport", self)  # jeszcze bez działania
-        pasek.addAction(self._akcja_eksport)
+        # Nagrywanie działa tylko w trakcie podglądu (blokady: _odswiez_blokady)
+        self._akcja_nagrywaj = QAction("Nagrywaj", self)
+        self._akcja_nagrywaj.setCheckable(True)
+        self._akcja_nagrywaj.setEnabled(False)
+        self._akcja_nagrywaj.triggered.connect(self._klik_nagrywaj)
+        pasek.addAction(self._akcja_nagrywaj)
+
+        # Lustro działa tylko w podglądzie na żywo (tylko wyświetlanie, analiza idzie z oryginału)
+        self._akcja_lustro = QAction("Lustro", self)
+        self._akcja_lustro.setCheckable(True)
+        self._akcja_lustro.setChecked(True)
+        self._akcja_lustro.toggled.connect(lambda *_: self._pokaz_klatke())
+        pasek.addAction(self._akcja_lustro)
+
 
     # Układ: trzy QSplitter zagnieżdżone w sobie--------------------
     def _utworz_uklad(self):
@@ -220,7 +258,12 @@ class MainWindow(QMainWindow):
 
     def _aktualizuj_etykiete(self):
         czas = f"{self._ostatni_czas:.1f}"
-        if self._dlugosc is None:
+        if self._zywy and self._nagrywa:
+            sekundy = int(time.perf_counter() - self._t_nagrania)
+            tekst = f"<span style='color:#d32f2f;'>●</span> Na żywo • nagrywanie {sekundy // 60:02d}:{sekundy % 60:02d}"
+        elif self._zywy:
+            tekst = f"Na żywo | czas: {czas} s"
+        elif self._dlugosc is None:
             tekst = f"Czas: {czas} s"
         else:
             tekst = f"{self._nazwa_pliku} | {self._fps:.0f} fps | {czas} / {self._dlugosc:.1f} s"
@@ -259,6 +302,10 @@ class MainWindow(QMainWindow):
         self.sygnal_przewin.connect(self._worker.seek)
         self.sygnal_ustawienia.connect(self._worker.set_settings)
         self.sygnal_anuluj.connect(self._worker.anuluj)
+        self.sygnal_zywy_start.connect(self._worker.start_zywy)
+        self.sygnal_zywy_stop.connect(self._worker.stop_zywy)
+        self.sygnal_nagrywanie_start.connect(self._worker.start_nagrywania)
+        self.sygnal_nagrywanie_stop.connect(self._worker.stop_nagrywania)
 
         # worker -> GUI
         self._worker.source_opened.connect(self._na_zrodlo)
@@ -273,6 +320,9 @@ class MainWindow(QMainWindow):
         self._worker.wyniki_calego_filmu.connect(self._na_caly_film)
         self._worker.error.connect(self._na_blad)
         self._worker.finished.connect(self._na_koniec)
+        self._worker.tryb_zywy.connect(self._na_tryb_zywy)
+        self._worker.nagrywanie.connect(self._na_nagrywanie)
+        self._worker.nagranie_zapisane.connect(self._na_nagranie_zapisane)
 
     # Akcje przycisków i przewijanie---------------------------
     def _otworz_plik(self):
@@ -283,6 +333,10 @@ class MainWindow(QMainWindow):
         )
         if not sciezka:  # użytkownik kliknął Anuluj
             return
+        self._otworz_sciezke(sciezka)
+
+    def _otworz_sciezke(self, sciezka):
+        """Wczytuje film do przeglądu: najpierw analiza całego filmu, potem odtwarzanie."""
         self._akcja_start.setChecked(False)  # nowy film zaczyna się w pauzie
         # Od tej chwili do końca analizy (albo błędu) kontrolki są zablokowane. Start wróci dopiero po analizie.
         self._film_gotowy = False
@@ -310,7 +364,7 @@ class MainWindow(QMainWindow):
 
     def _przewin_do_klatki(self, numer):
         # W trakcie analizy wyniki są nieaktualne, więc przewijanie (suwak, wykres, lista) jest wyłączone
-        if self._zajete:
+        if self._zajete or self._zywy:
             return
         self.sygnal_przewin.emit(numer)
 
@@ -344,6 +398,7 @@ class MainWindow(QMainWindow):
         self._ostatni_czas = 0.0
         self._timeline.set_data(np.array([]), np.array([]))
         self._timeline.ustaw_kursor(0.0)
+        self._timeline.wyczysc_znaczniki()
         self._suwak.ustaw_klatke(0)
         self._wyczysc_zdarzenia()
         self._panel.wyczysc()
@@ -385,7 +440,16 @@ class MainWindow(QMainWindow):
 
     def _na_klatke(self, ramka, wynik):
         self._ostatnia = (ramka, wynik)
+        self._zapisz_klatke(wynik)
+        if self._zywy:
+            self._zywy_czeka = True  # rysuje timer _rysuj_zywa; starsza klatka czeka na nadpisanie
+            return
         self._pokaz_klatke()
+        # Panel boczny pokazuje kąty tej klatki od razu, także po przewinięciu w pauzie
+        self._panel.pokaz_wynik(wynik)
+        self._odswiez_pozycje()
+
+    def _zapisz_klatke(self, wynik):
         numer = bezpieczny_odczyt(wynik, "frame_idx")
         if numer is not None:
             self._zapisz_wynik(numer, _lekki(wynik))
@@ -393,18 +457,22 @@ class MainWindow(QMainWindow):
         czas = bezpieczny_odczyt(wynik, "timestamp")
         if czas is not None:
             self._ostatni_czas = czas
-        # Panel boczny pokazuje kąty tej klatki od razu, także po przewinięciu w pauzie
-        self._panel.pokaz_wynik(wynik)
-        self._odswiez_pozycje()
+            if self._zywy:
+                self._usun_stare_wyniki(czas)
 
     def _pokaz_klatke(self):
         """Jedyne miejsce wyświetlania klatki: najpierw szkielet (na kopii), potem pokazanie."""
         if self._ostatnia is None:
             return  # jeszcze żadnej klatki nie było
         ramka, wynik = self._ostatnia
+        lustro = self._zywy and self._akcja_lustro.isChecked()
+        landmarks = bezpieczny_odczyt(wynik, "landmarks")
+        if lustro:
+            ramka = ramka[:, ::-1]  # odbicie tylko na ekranie: analiza i nagranie dostają oryginał
+            landmarks = _lustrzane_punkty(landmarks)
         if self._pokaz_szkielet:
             kolory = kolory_stawow(bezpieczny_odczyt(wynik, "si"), self._analizowane, *self._progi)
-            ramka = rysuj_szkielet(ramka, bezpieczny_odczyt(wynik, "landmarks"), kolory)
+            ramka = rysuj_szkielet(ramka, landmarks, kolory)
         self._wideo.show_frame(ramka)
 
     def _przelacz_szkielet(self, wlaczony):
@@ -427,6 +495,16 @@ class MainWindow(QMainWindow):
             # Usuwamy najstarszy wpis (pierwszy w kolejności dodawania), żeby pamięć nie rosła bez końca
             del self._wyniki[next(iter(self._wyniki))]
 
+    def _usun_stare_wyniki(self, czas_teraz):
+        # Na żywo bufor trzyma tylko okno wykresu. Wpisy są w kolejności klatek, więc usuwamy od początku
+        granica = czas_teraz - OKNO_ZYWE_S
+        while self._wyniki:
+            najstarszy = next(iter(self._wyniki))
+            czas = self._wyniki[najstarszy]["timestamp"]
+            if czas is None or czas >= granica:
+                break
+            del self._wyniki[najstarszy]
+
     def _odswiez_pozycje(self):
         # Kursor na wykresie, suwak i licznik czasu idą za bieżącą klatką
         self._timeline.ustaw_kursor(self._ostatni_czas)
@@ -441,6 +519,9 @@ class MainWindow(QMainWindow):
         self._timeline.set_thresholds(progi["warning"], progi["alarm"])
         self._panel.ustaw_progi(progi["warning"], progi["alarm"])
         stawy = list(ustawienia["joints"])
+        # Na żywo zmiana stawów zmienia średnią tylko od tej chwili: zaznaczamy to na wykresie
+        if self._zywy and stawy != self._analizowane:
+            self._timeline.dodaj_znacznik_zmiany(self._ostatni_czas, "zmiana stawów")
         # Kolory kółek zależą od progów i wybranych stawów, więc zapamiętujemy je i przerysowujemy klatkę
         self._analizowane = stawy
         self._progi = (progi["warning"], progi["alarm"])
@@ -482,11 +563,12 @@ class MainWindow(QMainWindow):
     # Blokady kontrolek i analiza całego filmu---------------------------
     def _odswiez_blokady(self):
         """Jedno miejsce, które włącza i wyłącza kontrolki: zależą od tego, czy film gotowy i czy trwa analiza."""
-        gotowe = self._film_gotowy and not self._zajete
+        gotowe = self._film_gotowy and not self._zajete and not self._zywy
         self._akcja_start.setEnabled(gotowe)
         self._suwak.setEnabled(gotowe)
-        self._akcja_reset.setEnabled(not self._zajete)
-        self._akcja_eksport.setEnabled(not self._zajete)
+        self._akcja_reset.setEnabled(not self._zajete and not self._zywy)
+        self._akcja_otworz.setEnabled(not self._zywy)
+        self._akcja_nagrywaj.setEnabled(self._zywy)
         self._panel_ustawien.setEnabled(not self._zajete)
 
     def _na_analiza_start(self, razem):
@@ -527,6 +609,93 @@ class MainWindow(QMainWindow):
         self._akcja_start.setChecked(False)
         self.statusBar().showMessage("Koniec nagrania – Start odtworzy od początku")
 
+    # Podgląd na żywo---------------------------------------------------
+    def _klik_kamera(self, wlaczona):
+        if not wlaczona:
+            self.sygnal_zywy_stop.emit()
+            return
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # Shift + klik: plik wideo jako udawana kamera (testy bez kamery)
+            folder = str(DATA_DIR) if DATA_DIR.is_dir() else ""
+            sciezka, _ = QFileDialog.getOpenFileName(
+                self, "Wybierz plik wideo (udawana kamera)", folder, "Pliki wideo (*.mp4 *.avi *.mov);;Wszystkie pliki (*)"
+            )
+            if not sciezka:
+                self._akcja_kamera.setChecked(False)
+                return
+            zrodlo = sciezka
+        else:
+            zrodlo = self._panel_ustawien.numer_kamery()
+        # Blokady od razu, zanim worker potwierdzi start
+        self._zywy = True
+        self._akcja_start.setChecked(False)
+        self._film_gotowy = False
+        self._info_danych = None
+        self._suwak.ustaw_zakres(None, None)
+        self._dlugosc = None  # z poprzedniego pliku już nieaktualne
+        self._liczba_klatek = None
+        self._fps = None
+        self._timeline.ustaw_zakres_czasu(None)
+        self._akcja_lustro.setChecked(True)
+        self._wyczysc_wyniki()
+        self._odswiez_blokady()
+        self.statusBar().showMessage("Uruchamianie podglądu…")
+        self.sygnal_zywy_start.emit(zrodlo)
+
+    def _na_tryb_zywy(self, wlaczony):
+        # Worker potwierdza start albo koniec podglądu (także po błędzie)
+        self._zywy = wlaczony
+        if not wlaczony:
+            self._nagrywa = False  # worker zamknął nagranie przed tym sygnałem
+        self._akcja_kamera.setChecked(wlaczony)  # programowo: nie wysyła triggered, więc bez pętli
+        if wlaczony:
+            self._timer_rysowania.start()
+            self.statusBar().showMessage("Na żywo – podgląd z kamery")
+        else:
+            self._timer_rysowania.stop()
+            self._zywy_czeka = False
+            self.statusBar().showMessage("Podgląd zatrzymany")
+        self._odswiez_blokady()
+
+    def _klik_nagrywaj(self, wlaczone):
+        if wlaczone:
+            self.sygnal_nagrywanie_start.emit()
+        else:
+            self.sygnal_nagrywanie_stop.emit()
+
+    def _na_nagrywanie(self, wlaczone):
+        # Worker potwierdza start albo koniec nagrywania (także po błędzie)
+        self._nagrywa = wlaczone
+        self._akcja_nagrywaj.setChecked(wlaczone)
+        if wlaczone:
+            self._t_nagrania = time.perf_counter()
+        self._aktualizuj_etykiete()
+
+    def _na_nagranie_zapisane(self, sciezka):
+        nazwa = Path(sciezka).name
+        self.statusBar().showMessage(f"Zapisano: {nazwa}")
+        pytanie = QMessageBox(self)
+        pytanie.setWindowTitle("Nagranie zapisane")
+        pytanie.setText(f"Otworzyć nagranie do analizy?\n\n{nazwa}")
+        tak = pytanie.addButton("Tak", QMessageBox.ButtonRole.YesRole)
+        pytanie.addButton("Nie", QMessageBox.ButtonRole.NoRole)
+        pytanie.exec()
+        if pytanie.clickedButton() is not tak:
+            return
+        if self._zywy:
+            self.sygnal_zywy_stop.emit()  # podgląd wyłączamy przed otwarciem; worker zrobi to w kolejności
+        self._otworz_sciezke(sciezka)
+
+    def _rysuj_zywa(self):
+        # Rysujemy najnowszą klatkę co ok. 16 ms. Starsze klatki są nadpisywane, więc obraz nie narasta
+        if not self._zywy_czeka or self._ostatnia is None:
+            return
+        self._zywy_czeka = False
+        _, wynik = self._ostatnia
+        self._pokaz_klatke()
+        self._panel.pokaz_wynik(wynik)
+        self._odswiez_pozycje()
+
     # Odświeżanie wykresu: QTimer co 100 ms, a nie przy każdej klatce------------------
     def _utworz_odswiezanie(self):
         self._odswiezanie = QTimer(self)  # rodzicem jest okno, więc timer działa w wątku GUI
@@ -534,12 +703,18 @@ class MainWindow(QMainWindow):
         self._odswiezanie.timeout.connect(self._odswiez_timeline)
         self._odswiezanie.start()
 
+        self._timer_rysowania = QTimer(self)  # rysowanie podglądu na żywo, ok. 60 razy na sekundę
+        self._timer_rysowania.setInterval(16)
+        self._timer_rysowania.timeout.connect(self._rysuj_zywa)
+
     def _odswiez_timeline(self):
         # Przerysowujemy wykres tylko wtedy, gdy doszły nowe wyniki (nie co 100 ms bez powodu)
         if self._wyniki_zmienione:
             self._wyniki_zmienione = False
             czasy, si = self._dane_wykresu()
             self._timeline.set_data(czasy, si)
+        if self._zywy:
+            self._timeline.ustaw_okno_czasu(self._ostatni_czas, OKNO_ZYWE_S)
         self._aktualizuj_etykiete()
 
     def _dane_wykresu(self):

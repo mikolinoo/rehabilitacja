@@ -9,6 +9,14 @@ POZIOM_UWAGA = "warning"
 POZIOM_ALARM = "alarm"
 POZIOM_BRAK = "brak"
 
+# Kolory poziomów w zapisie hex (#rrggbb): krzywa SI na wykresie i kółka na szkielecie
+KOLOR_HEX = {
+    POZIOM_OK: "#00c853",  # jaskrawy zielony: SI poniżej progu uwagi
+    POZIOM_UWAGA: "#ffc400",  # żółty: SI od uwagi do alarmu
+    POZIOM_ALARM: "#ff1744",  # mocny czerwony: SI od alarmu
+    POZIOM_BRAK: "#9e9e9e",  # szary: staw nieanalizowany albo brak danych
+}
+
 # (kolor tła, kolor tekstu)
 KOLORY = {
     POZIOM_OK: ("#a5f5a5", "#0b4d0b"),  # jasny zielony tło, ciemny tekst

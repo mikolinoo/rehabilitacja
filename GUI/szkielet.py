@@ -7,15 +7,7 @@ Nazwy punktów: docs/format_danych_gui.md.
 import cv2
 
 from GUI.gui_data_format import DEFAULT_JOINTS
-from GUI.kolory import POZIOM_ALARM, POZIOM_BRAK, POZIOM_OK, POZIOM_UWAGA, ocena_si
-
-# Kolory poziomów w zapisie hex (#rrggbb), takie same jak krzywa SI na wykresie
-KOLORY_HEX = {
-    POZIOM_OK: "#00c853",
-    POZIOM_UWAGA: "#ffc400",
-    POZIOM_ALARM: "#ff1744",
-    POZIOM_BRAK: "#9e9e9e",  # szary: staw nieanalizowany albo brak danych
-}
+from GUI.kolory import KOLOR_HEX, POZIOM_BRAK, ocena_si
 
 def hex_na_bgr(kolor):
     """Zamienia '#rrggbb' na krotkę BGR (OpenCV używa BGR)."""
@@ -24,7 +16,7 @@ def hex_na_bgr(kolor):
     niebieski = int(kolor[5:7], 16)
     return (niebieski, zielony, czerwony)
 
-KOLORY_POZIOMOW_BGR = {poziom: hex_na_bgr(kolor) for poziom, kolor in KOLORY_HEX.items()}
+KOLORY_POZIOMOW_BGR = {poziom: hex_na_bgr(kolor) for poziom, kolor in KOLOR_HEX.items()}
 KOLOR_KRESEK = (255, 255, 255)  # jeden neutralny kolor wszystkich kresek (BGR: biały)
 KOLOR_KONCOWKI = KOLORY_POZIOMOW_BGR[POZIOM_BRAK]  # nadgarstki i kostki bez oceny: szare kropki
 
